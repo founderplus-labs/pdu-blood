@@ -1,5 +1,7 @@
 # pdu in Blood
 
+[![ci](https://github.com/founderplus-labs/pdu-blood/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/founderplus-labs/pdu-blood/actions/workflows/ci.yml)
+
 A full rewrite of [`KSXGitHub/parallel-disk-usage`](https://github.com/KSXGitHub/parallel-disk-usage)
 (`pdu` 0.24.1) in the [Blood](https://blood-lang.org/) programming language.
 Open source, maintained by [Founderplus Labs](https://github.com/founderplus-labs).
