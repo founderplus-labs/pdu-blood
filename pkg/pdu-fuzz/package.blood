@@ -1,0 +1,9 @@
+Package {
+    name: "pdu-fuzz"
+    version: "0.24.1"
+    entry: "pdu.fuzz.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "pdu", source: .Path { path: "../pdu" }, allow_ffi: true }
+    ]
+}

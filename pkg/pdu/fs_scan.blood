@@ -517,28 +517,28 @@ priv fn work_through(
 }
 
 /// Scan all root paths.
-pub fn scan_roots(paths: Vec<pdu.os_name.Name>, cfg: Config, workers: u64, mut progress: pdu.progress.Progress) -> ScanOutput needs { std.os.Libc, pdu.mac_list.BulkSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn scan_roots(paths: Vec<pdu.os_name.Name>, config: Config, workers: u64, mut progress: pdu.progress.Progress) -> ScanOutput needs { std.os.Libc, pdu.mac_list.BulkSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let out = ScanOutput { tree: pdu.tree.file("", 0u64), records: [], errors: [], items: 0u64, total: 0u64, linked: 0u64, shared: 0u64 }
     let nodes: Vec<Node> = []
-    let started = start_roots(paths, cfg, mut nodes)
+    let started = start_roots(paths, config, mut nodes)
     report(mut out, mut started, mut progress)
     let queue = std.mem.replace(mut started.left, [])
     // More workers than this only wait for each other.
     let crew = std.num.min(std.num.max(1u64, workers), 1024u64)
-    if queue.len() > 0u64 { work_through(mut out, mut nodes, move queue, cfg, crew, mut progress) }
+    if queue.len() > 0u64 { work_through(mut out, mut nodes, move queue, config, crew, mut progress) }
     add_up(mut nodes)
     if paths.len() == 1u64 {
-        out.tree = tree_of(mut nodes, 0u64, pdu.tree.cut_for(nodes[0u64].size, cfg.min_ratio))
+        out.tree = tree_of(mut nodes, 0u64, pdu.tree.cut_for(nodes[0u64].size, config.min_ratio))
     } else {
         let all = 0u64
         for root in 0u64..paths.len() { all += nodes[root].size }
-        let cut = pdu.tree.cut_for(all, cfg.min_ratio)
+        let cut = pdu.tree.cut_for(all, config.min_ratio)
         let trees: Vec<pdu.tree.Tree> = []
         for root in 0u64..paths.len() {
             if cut.keeps(nodes[root].size) { trees.push(tree_of(mut nodes, root, cut)) }
         }
         out.tree = pdu.tree.Tree { name: pdu.os_name.of(""), size: all, children: move trees }
-        pdu.tree.retain_depth(mut out.tree, cfg.max_depth)
+        pdu.tree.retain_depth(mut out.tree, config.max_depth)
     }
     out
 }

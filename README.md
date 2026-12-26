@@ -9,35 +9,22 @@ deduplication, JSON output and JSON input. This port keeps the same CLI, the sam
 format, the same JSON schema (`2026-04-02`) and the same exit codes. It builds and runs on macOS
 and Linux; Windows is not supported.
 
-## Layout
+## Install
 
-| Rust source (pdu) | Blood file | What it does |
-| --- | --- | --- |
-| `src/args.rs`, `src/args/*` | `args.blood` | options, defaults, value validation |
-| `clap_builder` 4.6.7, `strsim` | `clap.blood` | the part of clap pdu goes through: token order, pending values, conflicts, usage lines, suggestions |
-| `src/bytes_format.rs`, `src/bytes_format/*` | `bytes_format.blood` | `plain` / `metric` / `binary` byte formatting, rounded division |
-| `src/data_tree.rs`, `src/data_tree/*` | `tree.blood` | tree type, depth retention, culling, sorting |
-| `src/tree_builder.rs`, `src/fs_tree_builder.rs` | `fs_scan.blood` | filesystem walk (stat, list, device boundary, hardlink recording), totals, depth cut-off |
-| (macOS only) | `mac_list.blood` | lists and measures a folder in one call, `getattrlistbulk(2)` |
-| `src/hardlink/*` | `hardlink.blood` | hardlink registry, summary, path-prefix deduplication |
-| `src/visualizer/*` | `visualizer.blood` | tree drawing, truncation, proportion bars, column widths |
-| `src/json_data.rs`, `src/data_tree/reflection.rs` | `json.blood` | JSON output and `--json-input` parsing/validation |
-| `serde_json` 1.0.154 | `serde.blood` | streaming JSON reader with serde's error texts, positions and recursion limit |
-| `unicode-width` 0.1.14, `str::trim`, `{:?}` | `rust_text.blood`, `unicode_tables.blood` | column width, white space and quoting of names |
-| `core::slice::sort_unstable_by` | `rust_sort.blood` | the exact order of entries with equal size |
-| `src/app/overlapping_arguments.rs` | `overlap.blood` | drop duplicate or nested directory arguments before dedup |
-| `src/os_string_display.rs`, `std::path` | `os_name.blood` | names and paths as raw bytes, so names that are not UTF-8 survive |
-| `src/status_board.rs`, `src/reporter/*` | `progress.blood` | stderr status line: 100 ms progress meter, error lines |
-| `src/app/hdd.rs`, `src/app/mount_point.rs`, `sysinfo` 0.40.3 | `hdd.blood` | `--threads=auto` HDD detection (Linux procfs/sysfs, virtual disks taken out) |
-| Rust `std::io::Error` display | `os_error.blood` | `Message (os error N)` formatting from `std.os.Errno` |
-| `src/lib.rs`, `cli/main.rs`, `src/app.rs` | `main.blood` | entry point, wiring, exit codes, help/version |
-| the `-h` / `--help` texts | `help.blood` | `-h` / `--help` texts |
+Prebuilt binaries are attached to [release v0.24.1](https://github.com/founderplus-labs/pdu-blood/releases/tag/v0.24.1):
 
-Tests live in `*_tests.blood` (Blood convention): 23 golden chart cases ported from pdu's own
-`tests/visualizer.rs`, unit and real-filesystem tests, and seeded properties in
-`fuzz_tests.blood` and `os_name_tests.blood`. `fuzz.blood` is the differential fuzzer and `fuzz_gen.blood` its generators.
+| Binary | Runs on |
+| --- | --- |
+| `pdu-aarch64-macos` | macOS on Apple Silicon |
+| `pdu-x86_64-linux-static` | any x86-64 Linux, no extra libraries |
+| `pdu-x86_64-linux-gnu` | x86-64 Linux with glibc 2.34 or newer |
+
+Check them with `sha256sum -c SHA256SUMS` (Linux) or `shasum -a 256 -c SHA256SUMS` (macOS).
 
 ## Build and test
+
+`workspace.blood` pins Blood 0.0.22; a `blood` that is already installed switches to that
+version. Running from the repository root covers every package.
 
 ```sh
 blood check
@@ -46,10 +33,26 @@ blood test                 # native (uses clang on the host)
 blood test --engine vm     # pure tests only (no host effects)
 blood test --seeds 300 -k fuzz_tests   # sweep the properties over more seeds
 blood build --release pdu.main -o pdu-bin
+blood build --release pdu.fuzz.main -o pdu-fuzz
 # a Linux binary without any library to install (needs musl-dev)
 blood build --release --target x86_64-unknown-linux-musl pdu.main -o pdu-static
 ./pdu-bin --quantity=apparent-size --bytes-format=binary --total-width=90 .
 ```
+
+## Repository layout
+
+A Blood workspace with two packages:
+
+```text
+workspace.blood        the workspace: members pkg/*, compiler 0.0.22
+pkg/pdu/               the pdu program, entry pdu.main
+  exports/             shell completions and manual page
+pkg/pdu-fuzz/          the differential fuzzer, entry pdu.fuzz.main
+docs/                  port map, verification report, speed measurements
+```
+
+Sources and their tests sit side by side in `pkg/pdu/` (`*_tests.blood`, Blood convention).
+[docs/port-map.md](docs/port-map.md) maps every Blood file to the Rust module it replaces.
 
 ## What is implemented
 
@@ -77,78 +80,23 @@ blood build --release --target x86_64-unknown-linux-musl pdu.main -o pdu-static
   is idle; `--threads=N` caps the workers at N, `--threads=max` uses the full Blood task pool,
   `--threads=auto` runs the HDD check first (an HDD prints pdu's warning and limits to 1)
 
-## Verification against the official binary
+## Verification
 
-The references are the official pdu 0.24.1 release binaries for macOS (`x86_64-apple-darwin`,
-under Rosetta) and Linux on x86-64 (both `x86_64-unknown-linux-gnu` and
-`x86_64-unknown-linux-musl`). Their SHA-256 sums were checked against the release. Every
-comparison covers stdout, stderr and exit code.
+Every run compares stdout, stderr and exit code against the official pdu 0.24.1 binaries. The
+differential fuzzer in `pkg/pdu-fuzz` found no difference on 3,000 argument sets, 1,996 damaged
+JSON inputs, 1,942 random trees and 1,430 real folders on macOS; on Linux the four runs matched
+7,998, 5,996, 5,805 and 2,188 cases. Where pdu itself crashes, this port answers instead.
 
-`fuzz.blood` builds a random case from a seed, runs both programs on it and compares them:
-
-```sh
-blood build pdu.fuzz.main -o pdu-fuzz
-./pdu-fuzz MODE OFFICIAL_PDU THIS_PDU WORKDIR FIRST_SEED COUNT
-```
-
-Results for this version (cases with the same output / cases that differ / cases where pdu crashed):
-
-| Mode | macOS | Linux, against gnu | Linux, against musl |
-| --- | --- | --- | --- |
-| `args`: valid and invalid options | 3,000 / 0 / 0 | 7,998 / 0 / 1 | 7,998 / 0 / 1 |
-| `damaged`: broken JSON input | 1,996 / 0 / 4 | 5,996 / 0 / 4 | 5,996 / 0 / 4 |
-| `chart`: random trees and layouts | 1,942 / 0 / 58 | 5,805 / 0 / 195 | 5,805 / 0 / 195 |
-| `files`: real folders with odd names, links and locked folders | 1,430 / 0 / 70 | 2,188 / 0 / 812 | 2,188 / 0 / 812 |
-
-`files` ran another 2,000 cases per Linux reference as an ordinary user, because root can read
-locked folders: 1,469 / 0 / 531. The static Linux build matched musl in a further 6,500 cases.
-
-In the "pdu crashed" cases there is no usable reference output; this port only has to survive
-them. `files` ignores two orders that pdu itself does not fix: hardlink `paths` and error lines
-from parallel threads. One Linux case got no answer from either program:
-`--total-width 18446744073709551615`, a line too long to finish drawing.
-
-Five bugs planted on purpose in copies of the code (column width, rounding, tie order,
-suggestions, error order) were each caught within 1,500 cases.
-
-Besides the fuzzer:
-
-- 124 fixed cases and 36 probes match, apart from the random order of hardlink `paths`
-- 1,176 runs per platform on folders around the sizes where the walk splits its work (0 to 9,000
-  entries), paths longer than the system accepts, 400 nested folders, locked folders and hardlinks
-  across folders, with 1, 2, 7 and all threads
-- 400 scans of a tree that three writers keep changing: no crash, no hang, only "No such file"
-  messages
-- `/usr`, `/System/Library/Fonts`, `/System/Library/Frameworks`, `/Library`, `/opt/homebrew` and
-  `/private/etc` on macOS, and `/usr`, `/etc` and `/var` on Linux, in all three quantities, plain,
-  with `--deduplicate-hardlinks` and with `--one-file-system`
-- HDD detection matches in 123 runs on Linux with made-up disks under `/sys/block` (SATA, NVMe,
-  MMC, VirtIO, Xen, device-mapper links, nested mounts); 61 of them printed the HDD warning
-
-This is evidence, not proof: inputs outside what the generators produce may still differ.
+[docs/verification.md](docs/verification.md) has the full table, the fuzzer usage and the fixed
+cases.
 
 ## Speed
 
-Median wall time with `--threads=max`, runs of all programs interleaved, files already in the
-system's cache. The Linux machine (7 shared x86-64 cores) runs other work too, so read these as
-ratios. The Mac is an M4; pdu has no arm64 release for it, so that column is pdu 0.24.1 built from
-source.
+With `--threads=max` and a warm cache, scanning 300,000 files on Linux takes 0.275 s against
+0.457 s for the fastest official x86-64 Linux binary. On an M4, `/usr` and the frameworks take
+0.245 s against 0.354 s for pdu built from source.
 
-| Folder | pdu gnu | pdu musl | this port | this port, static |
-| --- | --- | --- | --- | --- |
-| Linux, 300,000 files in 4,841 folders | 0.457 s | 0.889 s | 0.275 s | 0.345 s |
-| Linux, 150,000 files in one folder | 0.239 s | 0.288 s | 0.214 s | 0.225 s |
-| Linux, `/usr` of the machine | 0.203 s | 0.478 s | 0.179 s | 0.283 s |
-
-| Folder | pdu arm64 | this port |
-| --- | --- | --- |
-| macOS, `/usr` and `/System/Library/Frameworks` | 0.354 s | 0.245 s |
-| macOS, `/opt/homebrew` | 2.297 s | 1.582 s |
-
-Most of the time goes to the operating system, which has to look up every file; no language
-changes that. The gains come from asking for less: entries are looked up through their open folder,
-macOS answers for a whole folder in one call, workers never wait for each other, and the tree is
-built only from entries large enough to show.
+[docs/performance.md](docs/performance.md) has the full tables and the explanation.
 
 ## Known differences
 
@@ -170,5 +118,5 @@ Not tested: a physical spinning disk, network file systems and Windows.
 
 Apache-2.0, like pdu. The original work is © 2021 Hoàng Văn Khải; this port and its changes are
 © 2026 Founderplus Labs. The chart, the texts, the shell completions and the manual page in
-`exports/` come from [KSXGitHub/parallel-disk-usage](https://github.com/KSXGitHub/parallel-disk-usage).
+`pkg/pdu/exports/` come from [KSXGitHub/parallel-disk-usage](https://github.com/KSXGitHub/parallel-disk-usage).
 See [NOTICE](NOTICE).

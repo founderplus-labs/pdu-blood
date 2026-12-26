@@ -1,4 +1,12 @@
 .blood/
+/bin/
+/dist/
 /pdu-bin
 /pdu-fuzz
-dist/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
