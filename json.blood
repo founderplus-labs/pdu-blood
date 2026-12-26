@@ -1,0 +1,432 @@
+namespace pdu.json
+
+priv const SCHEMA_VERSION: str = "2026-04-02"
+priv const PDU_VERSION: str = "0.24.1"
+
+/// A name JSON cannot hold, because it is not valid UTF-8.
+pub struct NotUtf8 { pub name: pdu.os_name.Name }
+
+priv fn push_name(mut out: std.bytes.Bytes, name: pdu.os_name.Name) fails { NotUtf8 } {
+    let .Some(text) = pdu.os_name.as_text(name) else { fail NotUtf8 { name: name.clone() } }
+    std.json.push_str(mut out, text)
+}
+
+priv fn push_tree(mut out: std.bytes.Bytes, t: pdu.tree.Tree) fails { NotUtf8 } {
+    out.push_str("{\"name\":")
+    push_name(mut out, t.name)?
+    out.push_str(",\"size\":")
+    out.push_u64(t.size)
+    out.push_str(",\"children\":[")
+    let first = true
+    for child in t.children {
+        if !first { out.push_str(",") }
+        first = false
+        push_tree(mut out, child)?
+    }
+    out.push_str("]}")
+}
+
+priv fn push_summary(mut out: std.bytes.Bytes, s: pdu.hardlink.Summary) {
+    out.push_str("{\"inodes\":")
+    out.push_u64(s.inodes)
+    out.push_str(",\"exclusive_inodes\":")
+    out.push_u64(s.exclusive_inodes)
+    out.push_str(",\"all_links\":")
+    out.push_u64(s.all_links)
+    out.push_str(",\"detected_links\":")
+    out.push_u64(s.detected_links)
+    out.push_str(",\"exclusive_links\":")
+    out.push_u64(s.exclusive_links)
+    out.push_str(",\"shared_size\":")
+    out.push_u64(s.shared_size)
+    out.push_str(",\"exclusive_shared_size\":")
+    out.push_u64(s.exclusive_shared_size)
+    out.push_str("}")
+}
+
+priv fn summary_is_default(s: pdu.hardlink.Summary) -> bool {
+    s.inodes == 0u64 && s.exclusive_inodes == 0u64 && s.all_links == 0u64
+        && s.detected_links == 0u64 && s.exclusive_links == 0u64
+        && s.shared_size == 0u64 && s.exclusive_shared_size == 0u64
+}
+
+priv fn push_group(mut out: std.bytes.Bytes, g: pdu.hardlink.Group) fails { NotUtf8 } {
+    out.push_str("{\"ino\":")
+    out.push_u64(g.ino)
+    out.push_str(",\"dev\":")
+    out.push_u64(g.dev)
+    out.push_str(",\"size\":")
+    out.push_u64(g.size)
+    out.push_str(",\"links\":")
+    out.push_u64(g.links)
+    out.push_str(",\"paths\":[")
+    let first = true
+    for p in g.paths {
+        if !first { out.push_str(",") }
+        first = false
+        push_name(mut out, p)?
+    }
+    out.push_str("]}")
+}
+
+priv fn group_less(a: pdu.hardlink.Group, b: pdu.hardlink.Group) -> std.Ordering {
+    if a.ino < b.ino { return .Less }
+    if a.ino > b.ino { return .Greater }
+    a.dev.cmp(b.dev)
+}
+
+/// Which parts of the `shared` object to include.
+@derive(Copy)
+pub struct SharedFlags {
+    pub details: bool
+    pub summary: bool
+}
+
+/// Encode the JSON document `pdu --json-output` prints.
+pub fn encode(
+    t: pdu.tree.Tree,
+    blocks: bool,
+    move groups: Vec<pdu.hardlink.Group>,
+    flags: SharedFlags,
+) -> str fails { NotUtf8 } {
+    let summary = pdu.hardlink.summarize(groups)
+    let details_present = flags.details && groups.len() > 0u64
+    let summary_present = flags.summary && !summary_is_default(summary)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema-version\":\"${SCHEMA_VERSION}\",\"pdu\":\"${PDU_VERSION}\",\"unit\":")
+    if blocks { out.push_str("\"blocks\"") } else { out.push_str("\"bytes\"") }
+    out.push_str(",\"tree\":")
+    push_tree(mut out, t)?
+    if details_present || summary_present {
+        out.push_str(",\"shared\":{")
+        let wrote = false
+        if details_present {
+            groups.sort_by { (a: pdu.hardlink.Group, b: pdu.hardlink.Group) -> std.Ordering => group_less(a, b) }
+            out.push_str("\"details\":[")
+            // pdu writes paths in no fixed order; a sorted one stays the same from run to run.
+            for g in mut groups {
+                g.paths.sort_by { (a: pdu.os_name.Name, b: pdu.os_name.Name) -> std.Ordering => pdu.os_name.order(a, b) }
+            }
+            let first = true
+            for g in groups {
+                if !first { out.push_str(",") }
+                first = false
+                push_group(mut out, g)?
+            }
+            out.push_str("]")
+            wrote = true
+        }
+        if summary_present {
+            if wrote { out.push_str(",") }
+            out.push_str("\"summary\":")
+            push_summary(mut out, summary)
+            wrote = true
+        }
+        let _ = wrote
+        out.push_str("}")
+    }
+    out.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// One failure while reading `--json-input`.
+pub struct ParseFailure {
+    pub code: u8
+    pub message: str
+}
+
+pub struct ParsedData {
+    pub tree: pdu.tree.Tree
+    pub blocks: bool
+    pub details: Vec<pdu.hardlink.Group>
+    pub summary: Option<pdu.hardlink.Summary>
+}
+
+pub enum ParseOutcome {
+    Ok { data: ParsedData }
+    Err { failure: ParseFailure }
+}
+
+/// One struct field found in the input, by its place in the declaration.
+priv struct Slot {
+    priv field: u64
+    priv value: pdu.serde.Content
+}
+
+/// Fields in reading order, plus the failure serde raises once they are read.
+priv struct Opened {
+    priv slots: Vec<Slot>
+    priv after: Option<pdu.serde.Bad>
+}
+
+/// Open a struct written as an object or as an array of its fields.
+/// `optional` structs may leave out keys (an array must still list every field).
+priv fn open_struct(move c: pdu.serde.Content, name: str, keys: Vec<str>, optional: bool) -> Opened fails { pdu.serde.Bad } {
+    let slots: Vec<Slot> = []
+    let after: Option<pdu.serde.Bad> = .None
+    let want = keys.len()
+    match move c {
+        .Seq(items) => {
+            let got = items.len()
+            if got < want {
+                after = .Some(pdu.serde.custom("invalid length ${got}, expected struct ${name} with ${want} elements"))
+            } else if got > want {
+                after = .Some(pdu.serde.custom("invalid length ${got}, expected ${want} elements in sequence"))
+            }
+            for item in move items {
+                if slots.len() < want { slots.push(Slot { field: slots.len(), value: move item }) }
+            }
+        }
+        .Map(entries) => {
+            let seen: Vec<bool> = Vec.filled(want, false)
+            for entry in move entries {
+                if after is .Some(_) { continue }
+                for k in 0u64..want {
+                    if entry.key != keys[k] { continue }
+                    if seen[k] {
+                        after = .Some(pdu.serde.custom("duplicate field `${entry.key}`"))
+                    } else {
+                        seen[k] = true
+                        slots.push(Slot { field: k, value: std.mem.replace(mut entry.value, pdu.serde.Content.Null) })
+                    }
+                    break
+                }
+            }
+            if after.is_none() && !optional {
+                for k in 0u64..want {
+                    if !seen[k] {
+                        after = .Some(pdu.serde.custom("missing field `${keys[k]}`"))
+                        break
+                    }
+                }
+            }
+        }
+        other => fail pdu.serde.invalid_type(other, "struct ${name}")
+    }
+    Opened { slots: move slots, after: move after }
+}
+
+priv fn as_text(move c: pdu.serde.Content, expected: str) -> str fails { pdu.serde.Bad } {
+    match move c {
+        .Str(v) => v
+        other => fail pdu.serde.invalid_type(other, expected)
+    }
+}
+
+priv fn as_number(c: pdu.serde.Content, expected: str) -> u64 fails { pdu.serde.Bad } {
+    if c is .U64(v) { return v }
+    if c is .I64(v) { fail pdu.serde.custom("invalid value: integer `${v}`, expected ${expected}") }
+    fail pdu.serde.invalid_type(c, expected)
+}
+
+priv fn as_items(move c: pdu.serde.Content) -> Vec<pdu.serde.Content> fails { pdu.serde.Bad } {
+    match move c {
+        .Seq(items) => items
+        other => fail pdu.serde.invalid_type(other, "a sequence")
+    }
+}
+
+priv fn read_tree(move c: pdu.serde.Content) -> pdu.tree.Tree fails { pdu.serde.Bad } {
+    let opened = open_struct(move c, "Reflection", ["name", "size", "children"], false)?
+    let t = pdu.tree.file("", 0u64)
+    for slot in move opened.slots {
+        if slot.field == 0u64 {
+            t.name = pdu.os_name.of(as_text(move slot.value, "a string")?)
+        } else if slot.field == 1u64 {
+            t.size = as_number(slot.value, "u64")?
+        } else {
+            for child in move as_items(move slot.value)? { t.children.push(read_tree(move child)?) }
+        }
+    }
+    if opened.after is .Some(e) { fail e }
+    t
+}
+
+priv fn read_group(move c: pdu.serde.Content) -> pdu.hardlink.Group fails { pdu.serde.Bad } {
+    let opened = open_struct(move c, "ReflectionEntry", ["ino", "dev", "size", "links", "paths"], false)?
+    let g = pdu.hardlink.Group { ino: 0u64, dev: 0u64, size: 0u64, links: 0u64, paths: [] }
+    for slot in move opened.slots {
+        if slot.field == 4u64 {
+            let seen = Map.new<str, bool>()
+            for item in move as_items(move slot.value)? {
+                let path = as_text(move item, "path string")?
+                let key = pdu.os_name.key(path)
+                if !seen.contains(key) {
+                    seen.insert(key, true)
+                    g.paths.push(pdu.os_name.of(path))
+                }
+            }
+        } else {
+            let n = as_number(slot.value, "u64")?
+            if slot.field == 0u64 {
+                g.ino = n
+            } else if slot.field == 1u64 {
+                g.dev = n
+            } else if slot.field == 2u64 {
+                g.size = n
+            } else {
+                g.links = n
+            }
+        }
+    }
+    if opened.after is .Some(e) { fail e }
+    g
+}
+
+priv fn read_summary(move c: pdu.serde.Content) -> pdu.hardlink.Summary fails { pdu.serde.Bad } {
+    let keys: Vec<str> = ["inodes", "exclusive_inodes", "all_links", "detected_links", "exclusive_links", "shared_size", "exclusive_shared_size"]
+    let opened = open_struct(move c, "Summary", keys, false)?
+    let n: Vec<u64> = Vec.filled(7u64, 0u64)
+    for slot in move opened.slots {
+        let counts = slot.field != 2u64 && slot.field < 5u64
+        n[slot.field] = as_number(slot.value, if counts { "usize" } else { "u64" })?
+    }
+    if opened.after is .Some(e) { fail e }
+    pdu.hardlink.Summary {
+        inodes: n[0],
+        exclusive_inodes: n[1],
+        all_links: n[2],
+        detected_links: n[3],
+        exclusive_links: n[4],
+        shared_size: n[5],
+        exclusive_shared_size: n[6],
+    }
+}
+
+priv fn is_null(c: pdu.serde.Content) -> bool { c is .Null }
+
+/// The `unit` tag: true for blocks. serde also accepts the variant's index.
+priv fn read_unit(c: pdu.serde.Content) -> bool fails { pdu.serde.Bad } {
+    if c is .Str(v) {
+        if v == "bytes" { return false }
+        if v == "blocks" { return true }
+        fail pdu.serde.custom("unknown variant `${v}`, expected `bytes` or `blocks`")
+    }
+    if c is .U64(v) {
+        if v < 2u64 { return v == 1u64 }
+        fail pdu.serde.custom("invalid value: integer `${v}`, expected variant index 0 <= i < 2")
+    }
+    fail pdu.serde.invalid_type(c, "variant identifier")
+}
+
+/// Everything besides `schema-version` and `pdu`, read once the whole object is known.
+priv fn read_body(move entries: Vec<pdu.serde.Entry>) -> ParsedData fails { pdu.serde.Bad } {
+    let unit: Option<bool> = .None
+    let rest: Vec<pdu.serde.Entry> = []
+    for entry in move entries {
+        if entry.key == "unit" {
+            if unit.is_some() { fail pdu.serde.custom("duplicate field `unit`") }
+            unit = .Some(read_unit(entry.value)?)
+        } else {
+            rest.push(move entry)
+        }
+    }
+    let .Some(blocks) = unit else { fail pdu.serde.custom("missing field `unit`") }
+    let opened = open_struct(pdu.serde.Content.Map { entries: move rest }, "JsonTree", ["tree", "shared"], true)?
+    let tree: Option<pdu.tree.Tree> = .None
+    let details: Vec<pdu.hardlink.Group> = []
+    let has_details = false
+    let summary: Option<pdu.hardlink.Summary> = .None
+    for slot in move opened.slots {
+        if slot.field == 0u64 {
+            tree = .Some(read_tree(move slot.value)?)
+            continue
+        }
+        let shared = open_struct(move slot.value, "JsonShared", ["details", "summary"], true)?
+        for part in move shared.slots {
+            if is_null(part.value) { continue }
+            if part.field == 0u64 {
+                has_details = true
+                for g in move as_items(move part.value)? { details.push(read_group(move g)?) }
+            } else {
+                summary = .Some(read_summary(move part.value)?)
+            }
+        }
+        if shared.after is .Some(e) { fail e }
+    }
+    if opened.after is .Some(e) { fail e }
+    let .Some(t) = move tree else { fail pdu.serde.custom("missing field `tree`") }
+    if summary.is_none() && has_details { summary = .Some(pdu.hardlink.summarize(details)) }
+    ParsedData { tree: move t, blocks, details: move details, summary }
+}
+
+/// The members of the root object, whose opening brace is already consumed.
+priv fn read_members(mut r: pdu.serde.Reader) -> ParsedData fails { pdu.serde.Bad } {
+    let has_schema = false
+    let has_version = false
+    let rest: Vec<pdu.serde.Entry> = []
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if key == "schema-version" {
+            if has_schema { fail pdu.serde.custom("duplicate field `schema-version`") }
+            r.colon()?
+            let schema = r.string_value()?
+            if schema != SCHEMA_VERSION {
+                fail pdu.serde.custom("InvalidSchema: ${pdu.rust_text.debug(schema)}: input schema is not \"${SCHEMA_VERSION}\"")
+            }
+            has_schema = true
+        } else if key == "pdu" {
+            if has_version { fail pdu.serde.custom("duplicate field `pdu`") }
+            r.colon()?
+            let _ = r.optional_string()?
+            has_version = true
+        } else {
+            r.colon()?
+            rest.push(pdu.serde.Entry { key, value: r.value()? })
+        }
+    }
+    if !has_schema { fail pdu.serde.custom("missing field `schema-version`") }
+    read_body(move rest)?
+}
+
+priv fn read_document(mut r: pdu.serde.Reader) -> ParsedData fails { pdu.serde.Bad } {
+    r.open_object("struct JsonData")?
+    let members: Result<ParsedData, pdu.serde.Bad> = try { read_members(mut r)? }
+    let closed: Result<(), pdu.serde.Bad> = try { r.close_object()? }
+    match move members {
+        .Err(e) => fail r.locate(move e)
+        .Ok(data) => {
+            if closed is .Err(e) { fail e }
+            r.end()?
+            data
+        }
+    }
+}
+
+/// `base` joined with `part` like Rust's `Path::join`: an absolute part replaces the base.
+priv fn join(base: str, part: str) -> str {
+    if base.len() == 0u64 || part.starts_with("/") { return part.clone() }
+    if base.ends_with("/") { "${base}${part}" } else { "${base}/${part}" }
+}
+
+/// The first directory smaller than one of its children, parents before children.
+priv fn find_excess(t: pdu.tree.Tree, parent: str, unit: str) -> Option<str> {
+    let path = join(parent, pdu.os_name.shown(t.name))
+    for child in t.children {
+        if child.size > t.size {
+            let names = "${pdu.rust_text.debug(path)} (${unit}(${t.size})) is less than a child named ${pdu.os_name.debug(child.name)}"
+            return .Some("InvalidInputReflection: ExcessiveChildren: ${names} (${unit}(${child.size}))")
+        }
+    }
+    for child in t.children {
+        if find_excess(child, path, unit) is .Some(message) { return .Some(message) }
+    }
+    .None
+}
+
+/// Parse the JSON document read by `pdu --json-input`.
+pub fn parse_bytes(move input: Vec<u8>) -> ParseOutcome {
+    let r = pdu.serde.Reader.new(move input)
+    let read: Result<ParsedData, pdu.serde.Bad> = try { read_document(mut r)? }
+    match move read {
+        .Err(e) => .Err { failure: ParseFailure { code: 3u8, message: "DeserializationFailure: ${e.message} at line ${e.line} column ${e.column}" } }
+        .Ok(data) => {
+            if find_excess(data.tree, "", if data.blocks { "Blocks" } else { "Bytes" }) is .Some(message) {
+                return .Err { failure: ParseFailure { code: 5u8, message } }
+            }
+            .Ok { data: move data }
+        }
+    }
+}

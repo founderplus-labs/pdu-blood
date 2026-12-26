@@ -1,0 +1,146 @@
+namespace pdu.fs_tests
+
+priv fn find_child(t: pdu.tree.Tree, name: str) -> Option<pdu.tree.Tree> {
+    for c in t.children {
+        if pdu.os_name.shown(c.name) == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+test "scan real tree with hardlinks" {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("pdu-blood-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        std.sys.Fs.create_dir(dir.join("sub")?)?
+        std.sys.write_text(dir.join("a.txt")?, "1234567890")?
+        std.sys.write_text(dir.join("sub/b.txt")?, "12345")?
+        std.os.link(dir.join("sub/b.txt")?, dir.join("sub/b2.txt")?)?
+        let paths = pdu.os_name.all([base.clone()])
+        let cfg = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth: 5u64, dedupe: true, min_ratio: 0.0 }
+        let prog = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+        let out = pdu.fs_scan.scan_roots(paths, cfg, 4u64, mut prog)
+        assert out.errors.len() == 0u64
+        assert out.items == 5u64
+        assert out.records.len() == 2u64
+        let root = out.tree
+        assert pdu.os_name.shown(root.name) == base
+        match find_child(root, "a.txt") {
+            .Some(a) => assert a.size == 10u64,
+            .None => assert false,
+        }
+        match find_child(root, "sub") {
+            .Some(sub) => {
+                assert sub.children.len() == 2u64
+                let before = root.size
+                let registry = pdu.hardlink.registry_new()
+                for r in out.records { pdu.hardlink.registry_add(mut registry, r) }
+                assert registry.groups.len() == 1u64
+                assert registry.groups[0].links == 2u64
+                let groups = pdu.hardlink.dedup_groups(registry)
+                let root2 = out.tree.clone()
+                pdu.hardlink.dedup_tree(mut root2, groups)
+                assert root2.size == before - 5u64
+                match find_child(root2, "sub") {
+                    .Some(sub2) => assert sub2.size == sub.size - 5u64,
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        // Depth 2 keeps children but drops grandchildren, totals stay whole.
+        let cfg2 = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth: 2u64, dedupe: false, min_ratio: 0.0 }
+        let paths2 = pdu.os_name.all([base.clone()])
+        let prog2 = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+        let out2 = pdu.fs_scan.scan_roots(paths2, cfg2, 4u64, mut prog2)
+        assert out2.tree.size == out.tree.size
+        match find_child(out2.tree, "sub") {
+            .Some(sub) => assert sub.children.len() == 0u64 && sub.size > 0u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "scan missing root reports error" {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        let paths = pdu.os_name.all(["/nonexistent-pdu-blood-path"])
+        let cfg = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth: 2u64, dedupe: false, min_ratio: 0.0 }
+        let prog = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+        let out = pdu.fs_scan.scan_roots(paths, cfg, 4u64, mut prog)
+        assert out.errors.len() == 1u64
+        assert out.tree.size == 0u64
+        assert out.items == 0u64
+    }
+}
+
+test "multi roots build total root" {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("pdu-blood-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("x.txt")?, "123")?
+        std.sys.write_text(dir.join("y.txt")?, "12345")?
+        let paths = pdu.os_name.all([dir.join("x.txt")?, dir.join("y.txt")?])
+        let cfg = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth: 2u64, dedupe: false, min_ratio: 0.0 }
+        let prog = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+        let out = pdu.fs_scan.scan_roots(paths, cfg, 4u64, mut prog)
+        assert pdu.os_name.shown(out.tree.name) == ""
+        assert out.tree.children.len() == 2u64
+        assert out.tree.size == 8u64
+    }
+}
+
+test "overlap removal keeps container and first duplicate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("pdu-blood-overlap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir(dir.join("sub")?)?
+        std.sys.write_text(dir.join("sub/f.txt")?, "1")?
+        let sub = dir.join("sub")?
+        let f = dir.join("sub/f.txt")?
+        let files = pdu.os_name.all([f.clone(), sub.clone(), sub.clone()])
+        pdu.overlap.remove_overlapping(mut files)
+        // A plain file is not treated as an overlapping directory; the duplicate dir is dropped.
+        assert files.len() == 2u64
+        assert pdu.os_name.shown(files[0]) == f
+        assert pdu.os_name.shown(files[1]) == sub
+    }
+}
+
+test "a large folder is shared between workers without losing an entry" {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("pdu-blood-large")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        // Sizes that differ, so a mixed-up name would show.
+        let sizes: Map<str, u64> = Map.new<str, u64>()
+        let want = 0u64
+        let text = ""
+        for i in 0u64..2700u64 {
+            if i % 7u64 == 0u64 { text = "" } else { text.push("x") }
+            want += text.len()
+            sizes.insert("file-${i}", text.len())
+            std.sys.write_text(dir.join("file-${i}")?, text)?
+        }
+        std.sys.Fs.create_dir(dir.join("inner")?)?
+        std.sys.write_text(dir.join("inner/deep")?, "1234567")?
+        want += 7u64
+        want += std.i64.to_u64(std.sys.stat_size(std.os.lstat_bytes(std.bytes.of_str(base).view_of())?))
+        want += std.i64.to_u64(std.sys.stat_size(std.os.lstat_bytes(std.bytes.of_str(dir.join("inner")?).view_of())?))
+        for crew in [1u64, 2u64, 7u64] {
+            for max_depth in [1u64, 5u64] {
+                let cfg = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth, dedupe: true, min_ratio: 0.0 }
+                let prog = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+                let out = pdu.fs_scan.scan_roots(pdu.os_name.all([base.clone()]), cfg, crew, mut prog)
+                assert out.errors.len() == 0u64
+                assert out.items == 2703u64
+                assert out.tree.size == want
+                assert out.tree.children.len() == (if max_depth == 1u64 { 0u64 } else { 2701u64 })
+                for c in out.tree.children {
+                    if sizes.lookup(pdu.os_name.shown(c.name)) is .Some(size) { assert c.size == size }
+                }
+            }
+        }
+    }
+}

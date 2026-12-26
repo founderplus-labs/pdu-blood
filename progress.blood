@@ -1,0 +1,111 @@
+namespace pdu.progress
+
+/// Live scan progress written to stderr, with the same counters and wording as pdu.
+@derive(Copy)
+pub struct Progress {
+    pub enabled: bool
+    pub silent_errors: bool
+    pub line_width: u64
+    pub last_print_ns: u64
+    pub items: u64
+    pub total: u64
+    pub errors: u64
+    pub linked: u64
+    pub shared: u64
+}
+
+priv const INTERVAL_NS: u64 = 100_000_000u64
+
+/// How the meter should behave.
+@derive(Copy)
+pub struct Mode {
+    pub enabled: bool
+    pub silent_errors: bool
+}
+
+pub fn new(mode: Mode) -> Progress needs { std.sys.Clock } {
+    Progress {
+        enabled: mode.enabled,
+        silent_errors: mode.silent_errors,
+        line_width: 0u64,
+        last_print_ns: std.sys.Clock.now(),
+        items: 0u64,
+        total: 0u64,
+        errors: 0u64,
+        linked: 0u64,
+        shared: 0u64,
+    }
+}
+
+priv fn write_err_ignore(s: str) needs { std.sys.Stdio } {
+    let ok = try { std.sys.Stdio.write_err_bytes(s)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+priv fn clear_write(mut p: Progress, new_width: u64) needs { std.sys.Stdio } {
+    let out = "\r"
+    let i = 0u64
+    while i < p.line_width {
+        out.push(" ")
+        i += 1u64
+    }
+    out.push("\r")
+    write_err_ignore(out)
+    p.line_width = new_width
+}
+
+/// Clear the status line entirely.
+pub fn clear_line(mut p: Progress) needs { std.sys.Stdio } {
+    clear_write(mut p, 0u64)
+}
+
+/// Items were measured.
+pub fn add_received(mut p: Progress, items: u64, size: u64) {
+    p.items += items
+    p.total += size
+}
+
+/// Hardlinked files were detected.
+pub fn add_hardlink(mut p: Progress, links: u64, size: u64) {
+    p.linked += links
+    p.shared += size
+}
+
+/// Report a filesystem error: clear the meter, then print the message (unless silent).
+pub fn record_error(mut p: Progress, message: str) needs { std.sys.Stdio } {
+    p.errors += 1u64
+    if !p.silent_errors {
+        clear_write(mut p, 0u64)
+        std.sys.Stdio.eprintln(message)
+    }
+}
+
+/// Redraw the meter when 100 ms have passed since the last update.
+pub fn tick(mut p: Progress) needs { std.sys.Stdio, std.sys.Clock } {
+    if !p.enabled { return }
+    let now = std.sys.Clock.now()
+    if now >= p.last_print_ns + INTERVAL_NS {
+        p.last_print_ns = now
+        let msg = text(p.items, p.total, p.linked, p.shared, p.errors)
+        clear_write(mut p, 0u64)
+        let out = "\r"
+        out.push(msg)
+        write_err_ignore(out)
+        p.line_width = msg.len()
+    }
+}
+
+/// Clear the meter when the scan ends.
+pub fn finish(mut p: Progress) needs { std.sys.Stdio } {
+    clear_write(mut p, 0u64)
+}
+
+/// Text of the progress meter, same format as pdu.
+pub fn text(items: u64, total: u64, linked: u64, shared: u64, errors: u64) -> str {
+    let s = "(scanned ${items}, total ${total}"
+    if linked != 0u64 { s.push(", linked ${linked}") }
+    if shared != 0u64 { s.push(", shared ${shared}") }
+    if errors != 0u64 { s.push(", erred ${errors}") }
+    s.push(")")
+    s
+}

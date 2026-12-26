@@ -1,0 +1,192 @@
+namespace pdu.fuzz_gen
+
+// Random inputs shared by the property tests and the differential fuzzer (`pdu.fuzz`).
+// Everything is drawn from a `std.Tape`, so one seed always rebuilds the same case.
+
+priv const NAMES: [str; 26] = [
+    "a", "bin", "src", "README.md", "node_modules", "target", "x y", "file with a really long name.tar.gz",
+    "é", "e\u{301}", "日本語", "한국어", "ﾊﾝｶｸ", "ＦＵＬＬ", "👨‍👩‍👧", "🇮🇩", "1️⃣", "👍🏽",
+    "لا", "\u{200b}", "quote\"s", "it's", "back\\slash", ".hidden", "-dash", "ក្ក",
+]
+
+priv const EDGE_SIZES: [u64; 20] = [
+    0u64, 1u64, 511u64, 512u64, 999u64, 1000u64, 1023u64, 1024u64, 1250u64, 1280u64,
+    1536u64, 4096u64, 65535u64, 65536u64, 999950u64, 1048576u64, 1572864u64, 1073741824u64, 1099511627776u64, 1125899906842624u64,
+]
+
+priv const TOKENS: [str; 40] = [
+    "{", "}", "[", "]", ",", ":", "\"", "\\", "null", "true", "false", "nul", "tru", "-", "-1", "0", "01", "1.5", "1e5", "1e999",
+    "1.", "1e", "-0", "18446744073709551615", "18446744073709551616", "\\u0000", "\\ud83d", "\\ud83d\\ude00", "\\udc00", "\\x",
+    "\"name\":\"z\",", "\"size\":7,", "\"children\":[],", "\"tree\":{},", "\"unit\":0,", "\"unit\":\"blocks\",", "\"shared\":null,", "\"pdu\":null,",
+    "\n", " ",
+]
+
+priv const LONGS: [str; 26] = [
+    "json-input", "json-output", "bytes-format", "deduplicate-hardlinks", "detect-links", "dedupe-links", "one-file-system",
+    "top-down", "align-right", "quantity", "max-depth", "depth", "total-width", "width", "column-width", "min-ratio", "no-sort",
+    "silent-errors", "no-errors", "progress", "threads", "omit-json-shared-details", "omit-json-shared-summary", "help", "version", "nope",
+]
+
+priv const SHORTS: str = "bHxqdwmspbdwmqhVzé=-"
+
+priv const VALUES: [str; 44] = [
+    "1", "2", "10", "20", "0", "-1", "60", "+3", "+", "-", " 2", "2 ", "\u{a0}2", "\t7\n", "007", "1_0", "0x10", "18446744073709551615",
+    "18446744073709551616", "plain", "metric", "binary", "Binary", "bin", "apparent-size", "apparent", "block-size", "blocks", "len", "1024",
+    "inf", "auto", "max", "nan", "infinity", "1e-3", ".5", "0.", "0.1", "0.99999999", "1e-60", "", "--", "nowhere",
+]
+
+/// A short name: mostly from a pool that covers width and escape rules, sometimes random.
+pub fn name(mut t: std.Tape) -> str {
+    let kind = t.pick(8u64)
+    if kind == 0u64 { return t.utf8(6u64) }
+    if kind == 1u64 { return t.ascii(12u64) }
+    if kind == 2u64 { return "${NAMES[t.pick(NAMES.len)]}${NAMES[t.pick(NAMES.len)]}" }
+    NAMES[t.pick(NAMES.len)].clone()
+}
+
+priv fn size(mut t: std.Tape) -> u64 {
+    let kind = t.pick(6u64)
+    if kind == 0u64 { return EDGE_SIZES[t.pick(EDGE_SIZES.len)] }
+    if kind == 1u64 { return t.uint_span(0u64, 1u64 << 50u64) }
+    if kind == 2u64 { return t.uint_span(0u64, 2000000u64) }
+    // A tiny range makes ties common, which is what stresses the sort order.
+    t.uint_span(0u64, 6u64)
+}
+
+/// A tree no child of which outgrows its parent.
+pub fn tree(mut t: std.Tape, depth: u64) -> pdu.tree.Tree {
+    let kids: Vec<pdu.tree.Tree> = []
+    if depth > 0u64 {
+        let wide = t.pick(6u64) == 0u64
+        let count = t.uint_span(0u64, if wide { 90u64 } else { 5u64 })
+        for _i in 0u64..count { kids.push(tree(mut t, if wide { 0u64 } else { depth - 1u64 })) }
+    }
+    let own = size(mut t)
+    pdu.tree.dir(name(mut t), own, move kids)
+}
+
+/// A JSON document pdu accepts.
+pub fn document(mut t: std.Tape) -> str {
+    let groups: Vec<pdu.hardlink.Group> = []
+    if t.pick(3u64) == 0u64 {
+        for i in 0u64..t.uint_span(0u64, 3u64) {
+            let paths: Vec<pdu.os_name.Name> = []
+            for k in 0u64..t.uint_span(0u64, 3u64) { paths.push(pdu.os_name.of("p${i}/${k}")) }
+            let links = paths.len() + t.pick(2u64)
+            groups.push(pdu.hardlink.Group { ino: i, dev: 1u64, size: size(mut t), links, paths: move paths })
+        }
+    }
+    let depth = t.uint_span(0u64, 4u64)
+    let root = tree(mut t, depth)
+    // Percentages and bars multiply sizes, so sizes near 2^64 wrap around in pdu.
+    if t.pick(8u64) == 0u64 { root.size = t.uint_span(root.size, std.u64.MAX) }
+    let flags = pdu.json.SharedFlags { details: t.bool(), summary: t.bool() }
+    pdu.json.encode(root, t.bool(), move groups, flags) ?? "{}"
+}
+
+/// `text` damaged a few times: cut, duplicated, overwritten, or with a stray token inserted.
+pub fn damaged(mut t: std.Tape, text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    for _i in 0u64..t.uint_span(1u64, 3u64) {
+        let at = t.uint_span(0u64, out.len())
+        let kind = t.pick(6u64)
+        let head = out.view_of()[0u64..at].to_vec()
+        let tail = out.view_of()[at..out.len()].to_vec()
+        if kind == 0u64 {
+            tail.clear()
+        } else if kind == 1u64 {
+            let cut = std.num.min(tail.len(), t.uint_span(1u64, 12u64))
+            tail = tail.view_of()[cut..tail.len()].to_vec()
+        } else if kind == 2u64 {
+            let again = std.num.min(tail.len(), t.uint_span(1u64, 40u64))
+            for k in 0u64..again { head.push(tail[k]) }
+        } else if kind == 3u64 {
+            head.push(t.uint_span(0u64, 255u64).to_u8())
+        } else {
+            for b in std.bytes.of_str(TOKENS[t.pick(TOKENS.len)]) { head.push(b) }
+        }
+        for b in tail { head.push(b) }
+        out = move head
+    }
+    out
+}
+
+/// Chart options that are always valid.
+pub fn chart_options(mut t: std.Tape) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.bool() { out.push("--top-down") }
+    if t.bool() { out.push("--align-right") }
+    if t.pick(4u64) == 0u64 { out.push("--no-sort") }
+    let format = t.pick(4u64)
+    if format == 1u64 { out.push("--bytes-format=plain") }
+    if format == 2u64 { out.push("--bytes-format=binary") }
+    if t.pick(4u64) == 0u64 {
+        out.push("--column-width")
+        out.push("${t.uint_span(0u64, 60u64)}")
+        out.push("${t.uint_span(0u64, 60u64)}")
+    } else {
+        out.push("--total-width=${t.uint_span(0u64, 140u64)}")
+    }
+    if t.bool() { out.push("--max-depth=${t.uint_span(1u64, 6u64)}") }
+    let ratio = t.pick(4u64)
+    if ratio == 0u64 { out.push("--min-ratio=0") }
+    if ratio == 1u64 { out.push("--min-ratio=0.${t.uint_span(0u64, 999u64)}") }
+    out
+}
+
+/// `text` with one character dropped, doubled or swapped with its neighbour.
+priv fn misspelt(mut t: std.Tape, text: str) -> str {
+    let at = t.pick(text.len() - 1u64)
+    let kind = t.pick(3u64)
+    if kind == 0u64 { return "${text[0u64..at]}${text[at + 1u64..]}" }
+    if kind == 1u64 { return "${text[0u64..at]}${text[at..at + 1u64]}${text[at..]}" }
+    "${text[0u64..at]}${text[at + 1u64..at + 2u64]}${text[at..at + 1u64]}${text[at + 2u64..]}"
+}
+
+priv fn argument_value(mut t: std.Tape) -> str {
+    let kind = t.pick(8u64)
+    if kind == 0u64 { return "0.${t.uint_span(0u64, 99999u64)}" }
+    if kind == 1u64 { return t.ascii(5u64) }
+    if kind == 2u64 { return misspelt(mut t, VALUES[19u64 + t.pick(8u64)]) }
+    VALUES[t.pick(VALUES.len)].clone()
+}
+
+/// `text` as a name, now and then with a byte inside that breaks UTF-8.
+pub fn broken(mut t: std.Tape, text: str) -> pdu.os_name.Name {
+    if t.pick(8u64) != 0u64 { return pdu.os_name.of(text) }
+    let raw = std.bytes.of_str(text)
+    let at = t.uint_span(0u64, raw.len())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw.view_of()[0u64..at])
+    out.push_byte(t.uint_span(0x80u64, 0xFFu64).to_u8())
+    out.push_bytes(raw.view_of()[at..])
+    pdu.os_name.from_bytes(out.view_of())
+}
+
+/// Any command line, valid or not.
+pub fn arguments(mut t: std.Tape) -> Vec<str> {
+    let out: Vec<str> = []
+    let letters = pdu.rust_text.scalars(SHORTS)
+    for _i in 0u64..t.uint_span(0u64, 6u64) {
+        let kind = t.pick(8u64)
+        if kind < 2u64 {
+            out.push(argument_value(mut t))
+        } else if kind == 2u64 {
+            let cluster = "-"
+            for _k in 0u64..t.uint_span(1u64, 3u64) { cluster.push(std.text.from_scalar(letters[t.pick(letters.len())])) }
+            if t.bool() { cluster.push(argument_value(mut t)) }
+            out.push(cluster)
+        } else {
+            let known = LONGS[t.pick(LONGS.len)].clone()
+            let name = if t.pick(8u64) == 0u64 { misspelt(mut t, known) } else { known }
+            let attached = t.pick(3u64)
+            if attached == 0u64 {
+                out.push("--${name}=${argument_value(mut t)}")
+            } else {
+                out.push("--${name}")
+                if attached == 1u64 { out.push(argument_value(mut t)) }
+            }
+        }
+    }
+    out
+}

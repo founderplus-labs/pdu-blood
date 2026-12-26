@@ -1,0 +1,157 @@
+namespace pdu.hdd
+
+// The HDD check behind `--threads=auto`. pdu asks the sysinfo crate (0.40.3) which mounts are
+// rotational, then takes virtual disks out again, because Linux calls those rotational too.
+// The two steps read a device name differently, so both are kept as they are.
+
+pub struct Disk {
+    pub device: str
+    pub mount_point: str
+}
+
+/// File systems sysinfo does not list as disks.
+priv const SKIPPED: [str; 18] = [
+    "rootfs", "sysfs", "proc", "devtmpfs", "cgroup", "cgroup2", "pstore", "squashfs", "rpc_pipefs",
+    "iso9660", "devpts", "hugetlbfs", "mqueue", "tmpfs", "cifs", "nfs", "nfs4", "autofs",
+]
+
+priv const VIRTUAL_DRIVERS: [str; 7] = [
+    "virtio_blk", "virtio-blk", "xen_blkfront", "xen-blkfront", "vbd", "vmw_pvscsi", "hv_storvsc",
+]
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+/// The disks in the text of `/proc/mounts`, without pseudo and network file systems.
+pub fn parse_mounts(text: str) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    for line in text.lines() {
+        let fields: Vec<str> = []
+        for part in line.replace("\t", " ").split(" ") {
+            if part.len() > 0u64 { fields.push(part.clone()) }
+        }
+        if fields.len() < 3u64 { continue }
+        let mount_point = fields[1].replace("\\134", "\\").replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n")
+        let skipped = listed(SKIPPED, fields[2]) || fields[0].starts_with("sunrpc")
+            || mount_point.starts_with("/sys") || mount_point.starts_with("/proc")
+            || (mount_point.starts_with("/run") && !mount_point.starts_with("/run/media"))
+        if !skipped { out.push(Disk { device: fields[0].clone(), mount_point }) }
+    }
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// `name` without the digits at its end.
+priv fn undigited(name: str) -> str {
+    let end = name.len()
+    while end > 0u64 && is_digit(name.byte(end - 1u64)) { end -= 1u64 }
+    name[0u64..end].clone()
+}
+
+/// Base block device name from a `/dev/...` path, like pdu's `parse_block_device_name`.
+pub fn parse_block_device_name(device_path: str) -> Option<str> {
+    if !device_path.starts_with("/dev/") { return .None }
+    let name = device_path[5u64..].clone()
+    if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("xvd") { return .Some(undigited(name)) }
+    if name.starts_with("nvme") || name.starts_with("mmcblk") {
+        // A partition ends in `p` and digits.
+        let base = undigited(name)
+        if base.len() < name.len() && base.len() > 1u64 && base.ends_with("p") { return .Some(base[0u64..base.len() - 1u64].clone()) }
+    }
+    .Some(name)
+}
+
+/// Where sysinfo looks under `/sys/block` for `device`, whose real path is `real`.
+/// `.None` for a link that has to be looked up again under its real path.
+pub fn sysfs_name(device: str, real: str) -> Option<str> {
+    let linked = device.starts_with("/dev/mapper/") || device.starts_with("/dev/root")
+    if linked { return if real == device { .Some(real.clone()) } else { .None } }
+    let name = real.clone()
+    while name.starts_with("/dev/") { name = name[5u64..].clone() }
+    if device.starts_with("/dev/sd") || device.starts_with("/dev/vd") { return .Some(undigited(name)) }
+    if device.starts_with("/dev/nvme") || device.starts_with("/dev/mmcblk") {
+        return .Some(name[0u64..name.find("p") ?? name.len()].clone())
+    }
+    .Some(name)
+}
+
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// Does the kernel call this device rotational?
+priv fn is_rotational(device: str) -> bool needs { std.sys.Fs } {
+    let real = real_path(device)
+    let .Some(name) = sysfs_name(device, real) else { return is_rotational(real) }
+    let flag_path = std.path.join(std.path.join("/sys/block", name), "queue/rotational")
+    let flag: str = try { std.sys.Fs.read_text(flag_path)? } catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    flag.trim() == "1"
+}
+
+/// The block device pdu blames for `device`, when `/sys/block` knows it.
+priv fn block_device(device: str) -> Option<str> needs { std.sys.Fs } {
+    if device.starts_with("/dev/mapper/") || device.starts_with("/dev/root") {
+        let real = real_path(device)
+        return if real == device { .None } else { block_device(real) }
+    }
+    let .Some(name) = parse_block_device_name(device) else { return .None }
+    let known = try { std.sys.Fs.exists(std.path.join("/sys/block", name))? } catch { std.sys.IoError { .. } => false }
+    if known { .Some(name) } else { .None }
+}
+
+priv fn is_virtual(block_dev: str) -> bool needs { std.os.Libc } {
+    let .Some(target) = pdu.os_name.link_target("/sys/block/${block_dev}/device/driver") else { return false }
+    let text = std.text.from_utf8_lossy(target.view_of())
+    let driver = ""
+    for part in text.split("/") {
+        if part.len() > 0u64 { driver = part.clone() }
+    }
+    listed(VIRTUAL_DRIVERS, driver)
+}
+
+priv fn is_hdd(device: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !is_rotational(device) { return false }
+    let .Some(name) = block_device(device) else { return true }
+    !is_virtual(name)
+}
+
+/// The innermost mount point that holds `path`.
+priv fn mount_of(disks: Vec<Disk>, path: Vec<u8>) -> Option<str> {
+    let best: Option<str> = .None
+    let length = 0u64
+    for disk in disks {
+        if disk.mount_point.len() > length && pdu.os_name.within(path, std.bytes.of_str(disk.mount_point)) {
+            best = .Some(disk.mount_point.clone())
+            length = disk.mount_point.len()
+        }
+    }
+    best
+}
+
+/// Does any of these paths live on an HDD? Only Linux reports disk kind here; on other
+/// platforms the answer is no, which matches what pdu's sysinfo layer does there.
+pub fn detect_hdd(paths: Vec<pdu.os_name.Name>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !std.os.linux() { return false }
+    // Without `/proc/mounts` sysinfo sees no disks at all, which is not an error to pdu.
+    let mounts: str = try { std.sys.Fs.read_text("/proc/mounts")? } catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let disks = parse_mounts(mounts)
+    for path in paths {
+        let .Some(real) = pdu.os_name.canonical(path) else { continue }
+        let .Some(mount_point) = mount_of(disks, real) else { continue }
+        for disk in disks {
+            if disk.mount_point == mount_point && is_hdd(disk.device) { return true }
+        }
+    }
+    false
+}

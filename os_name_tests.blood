@@ -1,0 +1,41 @@
+namespace pdu.os_name_tests
+
+priv fn strip(path: str, prefix: str) -> Option<str> {
+    let rest = pdu.os_name.strip_prefix(std.bytes.of_str(path), std.bytes.of_str(prefix))
+    if rest is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes.view_of())) }
+    .None
+}
+
+test "prefixes are stripped by component, like Rust's Path" {
+    assert strip("main/sources/x", "main") == .Some("sources/x")
+    assert strip("./sub/b.txt", ".") == .Some("sub/b.txt")
+    assert strip("sub//./b.txt", "sub/") == .Some("b.txt")
+    assert strip("sub/b.txt", "other") == .None
+    assert strip("subway/b.txt", "sub") == .None
+    assert strip("main", "main") == .Some("")
+    assert strip("main", "main/a") == .None
+    assert strip("/a/b", "/a") == .Some("b")
+    assert strip("/a/b", "/") == .Some("a/b")
+    assert strip("a/b", "") == .Some("a/b")
+    // A leading `/` or `.` is part of the path.
+    assert strip("/a/b", "") == .Some("/a/b")
+    assert strip("/a/b", "a") == .None
+    assert strip("a/b", ".") == .None
+}
+
+test "names that are not UTF-8 keep their bytes" {
+    let name = pdu.os_name.from_bytes(b"q'q\xE2\x82z\xFF\n")
+    assert pdu.os_name.as_text(name) is .None
+    assert pdu.os_name.shown(name) == "\"q'q\\xE2\\x82z\\xFF\\n\""
+    let path = pdu.os_name.join(pdu.os_name.of("d/"), name)
+    assert pdu.os_name.bytes(path) == pdu.os_name.bytes(pdu.os_name.from_bytes(b"d/q'q\xE2\x82z\xFF\n"))
+}
+
+test "bytes survive the round trip through a name" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let raw: Vec<u8> = []
+    for _i in 0u64..t.uint_span(0u64, 12u64) { raw.push(t.uint_span(0u64, 255u64).to_u8()) }
+    let name = pdu.os_name.from_bytes(raw.view_of())
+    assert pdu.os_name.bytes(name) == raw
+    assert (pdu.os_name.as_text(name) is .Some(_)) == std.bytes.is_valid_utf8(raw.view_of())
+}

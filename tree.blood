@@ -1,0 +1,95 @@
+namespace pdu.tree
+
+/// Disk usage data of a filesystem tree.
+pub struct Tree {
+    pub name: pdu.os_name.Name
+    pub size: u64
+    pub children: Vec<Tree>
+}
+
+pub fn file(name: str, size: u64) -> Tree {
+    Tree { name: pdu.os_name.of(name), size, children: [] }
+}
+
+/// Create a directory node whose size is its own inode size plus the sizes of its children.
+pub fn dir(name: str, inode_size: u64, move children: Vec<Tree>) -> Tree {
+    let total = inode_size
+    for child in children {
+        total += child.size
+    }
+    Tree { name: pdu.os_name.of(name), size: total, children: move children }
+}
+
+/// Keep only the first `max_depth` levels (root is level 0).
+pub fn retain_depth(mut t: Tree, max_depth: u64) {
+    retain_at(mut t, 0u64, max_depth)
+}
+
+priv fn retain_at(mut t: Tree, depth: u64, max_depth: u64) {
+    if depth + 1u64 >= max_depth {
+        t.children.clear()
+        return
+    }
+    for child in mut t.children {
+        retain_at(mut child, depth + 1u64, max_depth)
+    }
+}
+
+/// Which entries are large enough to show.
+@derive(Copy)
+pub struct Cut {
+    pub least: Option<f32>
+}
+
+/// The cut for a tree of `total` size.
+pub fn cut_for(total: u64, min_ratio: f32) -> Cut {
+    if min_ratio <= 0.0 || std.f32.is_nan(min_ratio) { return Cut { least: .None } }
+    Cut { least: .Some(std.u64.to_f32(total) * min_ratio) }
+}
+
+pub fn Cut.keeps(cut: Cut, size: u64) -> bool {
+    match cut.least {
+        .Some(least) => std.u64.to_f32(size) >= least
+        .None => true
+    }
+}
+
+/// Cull descendants whose size is too small relative to the root.
+pub fn cull_insignificant(mut t: Tree, min_ratio: f32) {
+    let cut = cut_for(t.size, min_ratio)
+    if cut.least is .Some(_) { cull_children(mut t, cut) }
+}
+
+priv fn cull_children(mut t: Tree, cut: Cut) {
+    t.children.retain { child => cut.keeps(child.size) }
+    for child in mut t.children {
+        cull_children(mut child, cut)
+    }
+}
+
+/// Sort every level by size descending, with pdu's order for entries of equal size.
+pub fn sort_desc(mut t: Tree) {
+    for child in mut t.children {
+        sort_desc(mut child)
+    }
+    let sorted = in_size_order(std.mem.replace(mut t.children, []))
+    t.children = move sorted
+}
+
+priv fn in_size_order(move children: Vec<Tree>) -> Vec<Tree> {
+    let order: Vec<pdu.rust_sort.Item> = Vec.with_capacity<pdu.rust_sort.Item>(children.len())
+    let slots: Vec<Option<Tree>> = Vec.with_capacity<Option<Tree>>(children.len())
+    for child in move children {
+        order.push(pdu.rust_sort.Item { size: child.size, index: order.len() })
+        slots.push(.Some(move child))
+    }
+    pdu.rust_sort.sort(mut order)
+    let sorted: Vec<Tree> = Vec.with_capacity<Tree>(order.len())
+    for item in order {
+        match std.mem.replace(mut slots[item.index], .None) {
+            .Some(child) => sorted.push(move child)
+            .None => {}
+        }
+    }
+    sorted
+}

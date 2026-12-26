@@ -1,0 +1,180 @@
+namespace pdu.hardlink
+
+/// One detected hardlinked file.
+pub struct Record {
+    pub ino: u64
+    pub dev: u64
+    pub size: u64
+    pub links: u64
+    pub path: pdu.os_name.Name
+}
+
+/// All detected paths of one shared inode.
+pub struct Group {
+    pub ino: u64
+    pub dev: u64
+    pub size: u64
+    pub links: u64
+    pub paths: Vec<pdu.os_name.Name>
+}
+
+/// Registry collected while scanning.
+pub struct Registry {
+    pub groups: Vec<Group>
+    pub index: Map<str, u64>
+}
+
+pub fn registry_new() -> Registry {
+    Registry { groups: [], index: Map.new<str, u64>() }
+}
+
+/// Add a detected hardlink. Conflicting re-detections are ignored, like pdu does.
+pub fn registry_add(mut r: Registry, rec: Record) {
+    let key = "${rec.ino}:${rec.dev}"
+    match r.index.lookup(key) {
+        .Some(idx) => {
+            let g = r.groups[idx]
+            if g.size != rec.size || g.links != rec.links {
+                return
+            }
+            r.groups[idx].paths.push(rec.path.clone())
+        }
+        .None => {
+            let idx = r.groups.len()
+            let paths: Vec<pdu.os_name.Name> = []
+            paths.push(rec.path.clone())
+            r.groups.push(Group {
+                ino: rec.ino,
+                dev: rec.dev,
+                size: rec.size,
+                links: rec.links,
+                paths: move paths,
+            })
+            r.index.insert(key, idx)
+        }
+    }
+}
+
+/// Total size recorded for hardlinks.
+@derive(Copy)
+pub struct Summary {
+    pub inodes: u64
+    pub exclusive_inodes: u64
+    pub all_links: u64
+    pub detected_links: u64
+    pub exclusive_links: u64
+    pub shared_size: u64
+    pub exclusive_shared_size: u64
+}
+
+@overflow(wrap)
+pub fn summarize(groups: Vec<Group>) -> Summary {
+    let inodes = 0u64
+    let exclusive_inodes = 0u64
+    let all_links = 0u64
+    let detected_links = 0u64
+    let exclusive_links = 0u64
+    let shared_size = 0u64
+    let exclusive_shared_size = 0u64
+    for g in groups {
+        let paths = g.paths.len()
+        inodes += 1u64
+        all_links += g.links
+        detected_links += paths
+        shared_size += g.size
+        if g.links == paths {
+            exclusive_inodes += 1u64
+            exclusive_links += paths
+            exclusive_shared_size += g.size
+        }
+    }
+    Summary {
+        inodes,
+        exclusive_inodes,
+        all_links,
+        detected_links,
+        exclusive_links,
+        shared_size,
+        exclusive_shared_size,
+    }
+}
+
+priv fn size_text(size: u64, blocks: bool, fmt: pdu.bytes_format.Format) -> str {
+    if blocks { pdu.bytes_format.format_blocks(size) } else { pdu.bytes_format.format_bytes(size, fmt) }
+}
+
+/// Human-readable summary, same wording as pdu.
+pub fn summary_text(s: Summary, blocks: bool, fmt: pdu.bytes_format.Format) -> str {
+    let shared = size_text(s.shared_size, blocks, fmt)
+    let exclusive_shared = size_text(s.exclusive_shared_size, blocks, fmt)
+    if s.inodes == 0u64 {
+        return "There are no hardlinks.\n"
+    }
+    let out = "Hardlinks detected! "
+    if s.exclusive_inodes == s.inodes {
+        out.push("No files have links outside this tree\n")
+        out.push("* Number of shared inodes: ${s.inodes}\n")
+        out.push("* Total number of links: ${s.all_links}\n")
+        out.push("* Total shared size: ${shared}\n")
+    } else if s.exclusive_inodes == 0u64 {
+        out.push("All hardlinks within this tree have links without\n")
+        out.push("* Number of shared inodes: ${s.inodes}\n")
+        out.push("* Total number of links: ${s.all_links} total, ${s.detected_links} detected\n")
+        out.push("* Total shared size: ${shared}\n")
+    } else {
+        out.push("Some files have links outside this tree\n")
+        out.push("* Number of shared inodes: ${s.inodes} total, ${s.exclusive_inodes} exclusive\n")
+        out.push("* Total number of links: ${s.all_links} total, ${s.detected_links} detected, ${s.exclusive_links} exclusive\n")
+        out.push("* Total shared size: ${shared} total, ${exclusive_shared} exclusive\n")
+    }
+    out
+}
+
+/// A group of paths sharing one inode, used while deduplicating.
+pub struct DedupGroup {
+    pub size: u64
+    pub paths: Vec<Vec<u8>>
+}
+
+/// Convert the registry to deduplication input.
+pub fn dedup_groups(r: Registry) -> Vec<DedupGroup> {
+    let out: Vec<DedupGroup> = Vec.with_capacity<DedupGroup>(r.groups.len())
+    for g in r.groups {
+        let paths: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(g.paths.len())
+        for p in g.paths {
+            paths.push(pdu.os_name.bytes(p))
+        }
+        out.push(DedupGroup { size: g.size, paths: move paths })
+    }
+    out
+}
+
+/// Reduce the size of directories that have hardlinks, recursively.
+pub fn dedup_tree(mut t: pdu.tree.Tree, info: Vec<DedupGroup>) {
+    dedup_node(mut t, info)
+}
+
+@overflow(wrap)
+priv fn dedup_node(mut t: pdu.tree.Tree, info: Vec<DedupGroup>) {
+    if info.len() == 0u64 {
+        return
+    }
+    let prefix = pdu.os_name.bytes(t.name)
+    let sub: Vec<DedupGroup> = []
+    for g in info {
+        let suffices: Vec<Vec<u8>> = []
+        for p in g.paths {
+            if pdu.os_name.strip_prefix(p, prefix) is .Some(rest) { suffices.push(rest) }
+        }
+        if suffices.len() > 1u64 {
+            sub.push(DedupGroup { size: g.size, paths: move suffices })
+        }
+    }
+    for g in sub {
+        let n = g.paths.len()
+        t.size -= g.size * (n - 1u64)
+    }
+    for child in mut t.children {
+        dedup_node(mut child, sub)
+    }
+}

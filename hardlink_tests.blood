@@ -1,0 +1,50 @@
+namespace pdu.hardlink_tests
+
+test "bytes formats" {
+    assert pdu.bytes_format.format_bytes(999u64, .Metric) == "999   "
+    assert pdu.bytes_format.format_bytes(1000u64, .Metric) == "1.0K"
+    assert pdu.bytes_format.format_bytes(2530u64, .Metric) == "2.5K"
+    assert pdu.bytes_format.format_bytes(9999u64, .Metric) == "10.0K"
+    assert pdu.bytes_format.format_bytes(1024u64, .Binary) == "1.0K"
+    assert pdu.bytes_format.format_bytes(2530u64, .Binary) == "2.5K"
+    assert pdu.bytes_format.format_bytes(999u64, .Binary) == "999   "
+    assert pdu.bytes_format.format_bytes(1099511627776u64, .Binary) == "1.0T"
+    assert pdu.bytes_format.format_bytes(12345u64, .Plain) == "12345"
+}
+
+test "dedup reduces shared ancestors" {
+    let leaf1 = pdu.tree.file("x", 100u64)
+    let leaf2 = pdu.tree.file("y", 100u64)
+    let kids: Vec<pdu.tree.Tree> = []
+    kids.push(leaf1)
+    kids.push(leaf2)
+    let a = pdu.tree.dir("a", 0u64, move kids)
+    let other: Vec<pdu.tree.Tree> = []
+    let b = pdu.tree.dir("b", 0u64, move other)
+    let root_kids: Vec<pdu.tree.Tree> = []
+    root_kids.push(a)
+    root_kids.push(b)
+    let root = pdu.tree.dir("root", 0u64, move root_kids)
+    assert root.size == 200u64
+    let paths: Vec<Vec<u8>> = [std.bytes.of_str("root/a/x"), std.bytes.of_str("root/a/y")]
+    let groups: Vec<pdu.hardlink.DedupGroup> = []
+    groups.push(pdu.hardlink.DedupGroup { size: 100u64, paths: move paths })
+    pdu.hardlink.dedup_tree(mut root, groups)
+    assert root.size == 100u64
+    assert root.children[0].size == 100u64
+    assert root.children[1].size == 0u64
+}
+
+test "summary text" {
+    let groups: Vec<pdu.hardlink.Group> = []
+    let s0 = pdu.hardlink.summarize(groups)
+    assert pdu.hardlink.summary_text(s0, false, .Metric) == "There are no hardlinks.\n"
+    let paths = pdu.os_name.all(["a", "b"])
+    let g: Vec<pdu.hardlink.Group> = []
+    g.push(pdu.hardlink.Group { ino: 1u64, dev: 2u64, size: 2500u64, links: 2u64, paths: move paths })
+    let s = pdu.hardlink.summarize(g)
+    assert s.inodes == 1u64 && s.exclusive_inodes == 1u64 && s.all_links == 2u64 && s.detected_links == 2u64
+    assert s.shared_size == 2500u64 && s.exclusive_shared_size == 2500u64
+    let text = pdu.hardlink.summary_text(s, false, .Metric)
+    assert text == "Hardlinks detected! No files have links outside this tree\n* Number of shared inodes: 1\n* Total number of links: 2\n* Total shared size: 2.5K\n"
+}

@@ -1,0 +1,79 @@
+namespace pdu.mac_list
+
+// macOS can list a folder and measure its files in one call, getattrlistbulk(2). That saves a
+// call per file. It lists in the same order as readdir(3), and its numbers are those of lstat(2).
+
+/// Room for one answer.
+pub const CHUNK: u64 = 65536u64
+
+priv const RETURNED: u32 = 0x80000000u32
+priv const NAME: u32 = 0x1u32
+priv const DEVICE: u32 = 0x2u32
+priv const KIND: u32 = 0x8u32
+priv const INODE: u32 = 0x02000000u32
+priv const FAILED: u32 = 0x20000000u32
+priv const LINKS: u32 = 0x1u32
+priv const ALLOCATED: u32 = 0x4u32
+priv const LENGTH: u32 = 0x200u32
+priv const PLAIN_FILE: u32 = 1u32
+
+/// `struct attrlist`: which facts to answer with.
+@repr(C) @derive(Copy)
+pub struct Request {
+    pub sections: u16
+    pub reserved: u16
+    pub common: u32
+    pub volume: u32
+    pub folder: u32
+    pub file: u32
+    pub fork: u32
+}
+
+@target(os: "macos")
+pub shareable extern service BulkSys {
+    fn list(fd: i32, mut what: Request, mut buf: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+/// One entry in the buffer. `facts` is only there for plain files the system could measure.
+pub struct Entry {
+    pub name_off: u64
+    pub name_len: u64
+    pub facts: Option<pdu.fs_scan.Facts>
+}
+
+/// Fill `buf` with the next entries of an open folder; returns how many.
+pub fn next(dir: std.os.DirFd, mut buf: std.bytes.Bytes) -> u64 needs { BulkSys } fails { std.os.Errno } {
+    let what = Request {
+        sections: 5u16, reserved: 0u16, common: RETURNED | NAME | DEVICE | KIND | INODE | FAILED,
+        volume: 0u32, folder: 0u32, file: LINKS | ALLOCATED | LENGTH, fork: 0u32,
+    }
+    if buf.len() < CHUNK { buf = std.bytes.Bytes.zeroed(CHUNK) }
+    let n = BulkSys.list(dir.raw_fd(), mut what, mut buf.slice_mut(0u64, CHUNK), 0u64)?
+    if n < 0i32 { 0u64 } else { n.to_u64() }
+}
+
+/// Read the entry at `at`; the next one starts at the second number.
+pub fn entry(bytes: [u8], at: u64) -> (Entry, u64) {
+    let end = at + std.bytes.load_u32_le(bytes, at).to_u64()
+    let common = std.bytes.load_u32_le(bytes, at + 4u64)
+    let file = std.bytes.load_u32_le(bytes, at + 16u64)
+    let p = at + 24u64
+    if common & FAILED != 0u32 { p += 4u64 }
+    let name_off = p + std.bytes.load_u32_le(bytes, p).to_u64()
+    // The length counts the NUL at the end.
+    let name_len = std.bytes.load_u32_le(bytes, p + 4u64).to_u64() - 1u64
+    p += 8u64
+    let facts: Option<pdu.fs_scan.Facts> = .None
+    if common & (DEVICE | KIND | INODE) == DEVICE | KIND | INODE && file == LINKS | ALLOCATED | LENGTH
+        && std.bytes.load_u32_le(bytes, p + 4u64) == PLAIN_FILE {
+        facts = .Some(pdu.fs_scan.Facts {
+            folder: false,
+            dev: std.bytes.load_u32_le(bytes, p).to_u64(),
+            ino: std.bytes.load_u64_le(bytes, p + 8u64),
+            links: std.bytes.load_u32_le(bytes, p + 16u64).to_u64(),
+            blocks: std.bytes.load_i64_le(bytes, p + 20u64) / 512i64,
+            length: std.bytes.load_i64_le(bytes, p + 28u64),
+        })
+    }
+    (Entry { name_off, name_len, facts }, end)
+}

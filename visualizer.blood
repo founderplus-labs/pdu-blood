@@ -1,0 +1,493 @@
+namespace pdu.visualizer
+
+/// Direction the tree grows in the chart.
+@derive(Copy, Eq)
+pub enum Direction {
+    BottomUp
+    TopDown
+}
+
+/// Which side the bars are anchored to.
+@derive(Copy, Eq)
+pub enum BarAlignment {
+    Left
+    Right
+}
+
+/// How the line width is distributed across columns.
+@derive(Copy, Eq)
+pub enum WidthSpec {
+    Total { width: u64 }
+    Components { tree_max: u64, bar: u64 }
+}
+
+priv const PERCENTAGE_COLUMN_MAX_WIDTH: u64 = 4u64
+priv const BORDER_COLUMNS: u64 = 3u64
+priv const MIN_BAR_WIDTH: u64 = 10u64
+priv const MIN_OVERALL_WIDTH: u64 = 17u64
+priv const EXTRA_COLS: u64 = 3u64
+
+@derive(Copy, Eq)
+priv enum ChildPosition { Init, Last }
+
+@derive(Copy, Eq)
+priv enum Parenthood { Childless, Parent }
+
+@derive(Copy)
+priv struct Ancestor {
+    priv row_index: u64
+    priv node_data: u64
+    priv sibling_count: u64
+    priv index_as_child: u64
+    priv children_count: u64
+}
+
+priv struct InitialRow {
+    priv name: str
+    priv node_data: u64
+    priv row_index: u64
+    priv sibling_count: u64
+    priv index_as_child: u64
+    priv children_count: u64
+    priv ancestors: Vec<Ancestor>
+    priv preceding_sibling: Option<u64>
+    priv size_text: str
+    priv percentage: str
+}
+
+priv struct InitialTable {
+    priv rows: Vec<InitialRow>
+    priv size_column_width: u64
+}
+
+priv struct BuildCtx {
+    priv rows: Vec<InitialRow>
+    priv size_column_width: u64
+    priv total: u64
+    priv fmt: pdu.bytes_format.Format
+    priv blocks: bool
+}
+
+priv struct TreeRow {
+    priv name: str
+    priv node_data: u64
+    priv row_index: u64
+    priv sibling_count: u64
+    priv index_as_child: u64
+    priv children_count: u64
+    priv ancestors: Vec<Ancestor>
+    priv preceding_sibling: Option<u64>
+    priv size_text: str
+    priv percentage: str
+    priv child_position: ChildPosition
+    priv parenthood: Parenthood
+    priv ancestor_positions: Vec<ChildPosition>
+    priv display_name: str
+    priv slice_text: str
+    priv included: bool
+}
+
+priv struct TreeTable {
+    priv rows: Vec<TreeRow>
+    priv size_column_width: u64
+    priv tree_column_width: u64
+}
+
+priv fn position_of(index_as_child: u64, sibling_count: u64) -> ChildPosition {
+    if index_as_child + 1u64 < sibling_count { ChildPosition.Init } else { ChildPosition.Last }
+}
+
+priv fn parenthood_of(children_count: u64) -> Parenthood {
+    if children_count == 0u64 { Parenthood.Childless } else { Parenthood.Parent }
+}
+
+priv fn visit(
+    t: pdu.tree.Tree,
+    ancestors: Vec<Ancestor>,
+    index_as_child: u64,
+    preceding_sibling: Option<u64>,
+    mut ctx: BuildCtx,
+) -> u64 {
+    let row_index = ctx.rows.len()
+    let sibling_count = if ancestors.len() > 0u64 {
+        let last = ancestors[ancestors.len() - 1u64]
+        last.children_count
+    } else {
+        1u64
+    }
+    let percentage = if ctx.total == 0u64 {
+        "0%"
+    } else {
+        let p = pdu.bytes_format.rounded_div(mul_wrap(t.size, 100u64), ctx.total)
+        "${p}%"
+    }
+    let size_text = if ctx.blocks { pdu.bytes_format.format_blocks(t.size) } else { pdu.bytes_format.format_bytes(t.size, ctx.fmt) }
+    let sw = pdu.rust_text.width(size_text)
+    if sw > ctx.size_column_width { ctx.size_column_width = sw }
+    let children_count = t.children.len()
+    ctx.rows.push(InitialRow {
+        name: pdu.os_name.shown(t.name),
+        node_data: t.size,
+        row_index,
+        sibling_count,
+        index_as_child,
+        children_count,
+        ancestors: ancestors.clone(),
+        preceding_sibling,
+        size_text,
+        percentage,
+    })
+    let me = Ancestor {
+        row_index,
+        node_data: t.size,
+        sibling_count,
+        index_as_child,
+        children_count,
+    }
+    let prev: Option<u64> = .None
+    let i = 0u64
+    for child in t.children {
+        let child_ancestors = ancestors.clone()
+        child_ancestors.push(me)
+        let child_row = visit(child, child_ancestors, i, prev, mut ctx)
+        prev = .Some(child_row)
+        i += 1u64
+    }
+    row_index
+}
+
+priv fn render_initial(t: pdu.tree.Tree, fmt: pdu.bytes_format.Format, blocks: bool) -> InitialTable {
+    let ctx = BuildCtx {
+        rows: [],
+        size_column_width: 0u64,
+        total: t.size,
+        fmt,
+        blocks,
+    }
+    visit(t, [], 0u64, .None, mut ctx)
+    let ctx_rows = move ctx.rows
+    let ctx_sw = ctx.size_column_width
+    InitialTable { rows: move ctx_rows, size_column_width: ctx_sw }
+}
+
+priv fn truncate_chars(s: str, keep: u64) -> str {
+    let b = s.floor_char_boundary(std.num.min(keep, s.len()))
+    let head = s[0..b]
+    "${head}..."
+}
+
+priv fn render_tree(move initial: InitialTable, direction: Direction, max_width: u64) -> TreeTable {
+    let n = initial.rows.len()
+    let initial_sw = initial.size_column_width
+    let excluded: Vec<bool> = Vec.filled(n, false)
+    let rows: Vec<TreeRow> = Vec.with_capacity<TreeRow>(n)
+    let tree_col = 0u64
+    let i = 0u64
+    for row in move initial.rows {
+        let cp = position_of(row.index_as_child, row.sibling_count)
+        let pp = parenthood_of(row.children_count)
+        let anc_pos: Vec<ChildPosition> = Vec.with_capacity<ChildPosition>(row.ancestors.len())
+        for a in row.ancestors {
+            anc_pos.push(position_of(a.index_as_child, a.sibling_count))
+        }
+        let required = row.ancestors.len() * 2u64 + 3u64
+        let full = required + pdu.rust_text.width(row.name)
+        let display_name = row.name.clone()
+        let fits = true
+        if full <= max_width {
+            if full > tree_col { tree_col = full }
+        } else {
+            let min_width = required + 3u64
+            if min_width >= max_width {
+                fits = false
+            } else {
+                let keep = max_width - min_width
+                display_name = truncate_chars(row.name, keep)
+                // The cut counts bytes, so a wide name may end up narrower than the limit.
+                let cut = required + pdu.rust_text.width(display_name)
+                if cut > tree_col { tree_col = cut }
+            }
+        }
+        if !fits {
+            excluded[i] = true
+        }
+        rows.push(TreeRow {
+            name: row.name,
+            node_data: row.node_data,
+            row_index: row.row_index,
+            sibling_count: row.sibling_count,
+            index_as_child: row.index_as_child,
+            children_count: row.children_count,
+            ancestors: move row.ancestors,
+            preceding_sibling: row.preceding_sibling,
+            size_text: row.size_text,
+            percentage: row.percentage,
+            child_position: cp,
+            parenthood: pp,
+            ancestor_positions: move anc_pos,
+            display_name,
+            slice_text: "",
+            included: true,
+        })
+        i += 1u64
+    }
+    // Transitive closure: a child of an excluded row is excluded too.
+    let j = 0u64
+    while j < n {
+        if !excluded[j] {
+            if rows[j].ancestors.len() > 0u64 {
+                let p = rows[j].ancestors[rows[j].ancestors.len() - 1u64].row_index
+                if excluded[p] { excluded[j] = true }
+            }
+        }
+        j += 1u64
+    }
+    // Adjust surviving rows: fewer children, new "last sibling" markers.
+    let k = 0u64
+    while k < n {
+        if excluded[k] {
+            if rows[k].ancestors.len() > 0u64 {
+                let p = rows[k].ancestors[rows[k].ancestors.len() - 1u64].row_index
+                if rows[p].children_count == 1u64 {
+                    rows[p].children_count = 0u64
+                    rows[p].parenthood = Parenthood.Childless
+                } else if rows[p].children_count > 0u64 {
+                    rows[p].children_count -= 1u64
+                }
+                if rows[k].preceding_sibling is .Some(pre) {
+                    let all_excluded = all_following_siblings_excluded(rows, excluded, k, n, p)
+                    if all_excluded { rows[pre].child_position = ChildPosition.Last }
+                }
+            }
+        }
+        k += 1u64
+    }
+    // Build the final slice text for kept rows.
+    let m = 0u64
+    while m < n {
+        if !excluded[m] {
+            let text = ""
+            for pos in rows[m].ancestor_positions {
+                match pos {
+                    .Init => text.push("│ ")
+                    .Last => text.push("  ")
+                }
+            }
+            text.push(skeletal(rows[m].child_position, direction, rows[m].parenthood))
+            text.push(rows[m].display_name)
+            rows[m].slice_text = text
+        } else {
+            rows[m].included = false
+        }
+        m += 1u64
+    }
+    let kept: Vec<TreeRow> = Vec.with_capacity<TreeRow>(n)
+    for row in move rows {
+        if row.included { kept.push(move row) }
+    }
+    TreeTable {
+        rows: move kept,
+        size_column_width: initial_sw,
+        tree_column_width: tree_col,
+    }
+}
+
+priv fn all_following_siblings_excluded(
+    rows: Vec<TreeRow>,
+    excluded: Vec<bool>,
+    from: u64,
+    n: u64,
+    parent: u64,
+) -> bool {
+    let j = from
+    while j < n {
+        let in_subtree = false
+        for a in rows[j].ancestors {
+            if a.row_index == parent { in_subtree = true }
+        }
+        if !in_subtree { break }
+        let direct = false
+        if rows[j].ancestors.len() > 0u64 {
+            let p = rows[j].ancestors[rows[j].ancestors.len() - 1u64].row_index
+            direct = p == parent
+        }
+        if direct && !excluded[j] { return false }
+        j += 1u64
+    }
+    true
+}
+
+priv fn skeletal(cp: ChildPosition, direction: Direction, pp: Parenthood) -> str {
+    match (cp, direction, pp) {
+        (ChildPosition.Init, Direction.BottomUp, Parenthood.Parent) => "├─┴"
+        (ChildPosition.Init, Direction.BottomUp, Parenthood.Childless) => "├──"
+        (ChildPosition.Init, Direction.TopDown, Parenthood.Parent) => "├─┬"
+        (ChildPosition.Init, Direction.TopDown, Parenthood.Childless) => "├──"
+        (ChildPosition.Last, Direction.BottomUp, Parenthood.Parent) => "┌─┴"
+        (ChildPosition.Last, Direction.BottomUp, Parenthood.Childless) => "┌──"
+        (ChildPosition.Last, Direction.TopDown, Parenthood.Parent) => "└─┬"
+        (ChildPosition.Last, Direction.TopDown, Parenthood.Childless) => "└──"
+    }
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let n = pdu.rust_text.width(s)
+    if n >= width { return s.clone() }
+    let out = ""
+    let i = n
+    while i < width {
+        out.push(" ")
+        i += 1u64
+    }
+    out.push(s)
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let n = pdu.rust_text.width(s)
+    let out = s.clone()
+    let i = n
+    while i < width {
+        out.push(" ")
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_repeat(mut s: str, ch: str, count: u64) {
+    let i = 0u64
+    while i < count {
+        s.push(ch)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mul_wrap(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn bar_value(data: u64, width: u64, total: u64) -> u64 {
+    if total == 0u64 { 0u64 } else { pdu.bytes_format.rounded_div(mul_wrap(data, width), total) }
+}
+
+priv fn bar_text(lv0: u64, lv1: u64, lv2: u64, lv3: u64, lv4: u64, alignment: BarAlignment) -> str {
+    let s = ""
+    match alignment {
+        .Left => {
+            push_repeat(mut s, "█", lv0)
+            push_repeat(mut s, "▓", lv1)
+            push_repeat(mut s, "▒", lv2)
+            push_repeat(mut s, "░", lv3)
+            push_repeat(mut s, " ", lv4)
+        }
+        .Right => {
+            push_repeat(mut s, " ", lv4)
+            push_repeat(mut s, "░", lv3)
+            push_repeat(mut s, "▒", lv2)
+            push_repeat(mut s, "▓", lv1)
+            push_repeat(mut s, "█", lv0)
+        }
+    }
+    s
+}
+
+/// Columns between two bar levels. Levels only cross when sizes near 2^64 wrapped around.
+priv fn gap(from: u64, to: u64) -> u64 {
+    if to > from { to - from } else { 0u64 }
+}
+
+priv fn finish_rows(move table: TreeTable, total: u64, width: u64, alignment: BarAlignment) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(table.rows.len())
+    for row in table.rows {
+        let lv0 = bar_value(row.node_data, width, total)
+        let lv1 = if row.ancestors.len() > 3u64 { bar_value(row.ancestors[3u64].node_data, width, total) } else { lv0 }
+        let lv2 = if row.ancestors.len() > 2u64 { bar_value(row.ancestors[2u64].node_data, width, total) } else { lv1 }
+        let lv3 = if row.ancestors.len() > 1u64 { bar_value(row.ancestors[1u64].node_data, width, total) } else { lv2 }
+        let lv4 = width
+        let bar = bar_text(lv0, gap(lv0, lv1), gap(lv1, lv2), gap(lv2, lv3), gap(lv3, lv4), alignment)
+        let line = ""
+        line.push(pad_left(row.size_text, table.size_column_width))
+        line.push(" ")
+        line.push(pad_right(row.slice_text, table.tree_column_width))
+        line.push("│")
+        line.push(bar)
+        line.push("│")
+        line.push(pad_left(row.percentage, PERCENTAGE_COLUMN_MAX_WIDTH))
+        out.push(line)
+    }
+    out
+}
+
+/// Produce the chart lines for a tree.
+pub fn rows(
+    t: pdu.tree.Tree,
+    fmt: pdu.bytes_format.Format,
+    blocks: bool,
+    direction: Direction,
+    alignment: BarAlignment,
+    spec: WidthSpec,
+) -> Vec<str> {
+    let current = spec
+    loop {
+        let initial = render_initial(t, fmt, blocks)
+        let min_width = initial.size_column_width + PERCENTAGE_COLUMN_MAX_WIDTH + BORDER_COLUMNS
+        match current {
+            .Total { width } => {
+                if width <= min_width {
+                    current = WidthSpec.Components { tree_max: min_width, bar: EXTRA_COLS }
+                } else if width <= MIN_OVERALL_WIDTH {
+                    current = WidthSpec.Components { tree_max: min_width, bar: MIN_OVERALL_WIDTH + EXTRA_COLS }
+                } else {
+                    let tree_max_width = std.num.min(width - min_width, width - MIN_OVERALL_WIDTH)
+                    let table0 = render_tree(move initial, direction, tree_max_width)
+                    let min2 = table0.size_column_width + PERCENTAGE_COLUMN_MAX_WIDTH + BORDER_COLUMNS + table0.tree_column_width
+                    if width <= min2 {
+                        current = WidthSpec.Components { tree_max: min2, bar: 1u64 }
+                    } else {
+                        let bar_width = width - min2
+                        return finish_rows(move table0, t.size, bar_width, alignment)
+                    }
+                }
+            }
+            .Components { tree_max, bar } => {
+                if bar < 1u64 {
+                    current = WidthSpec.Components { tree_max, bar: 1u64 }
+                } else {
+                    let table0 = render_tree(move initial, direction, tree_max)
+                    return finish_rows(move table0, t.size, bar, alignment)
+                }
+            }
+        }
+    }
+}
+
+/// Render the chart, ending every line with a newline.
+pub fn render(
+    t: pdu.tree.Tree,
+    fmt: pdu.bytes_format.Format,
+    blocks: bool,
+    direction: Direction,
+    alignment: BarAlignment,
+    spec: WidthSpec,
+) -> str {
+    let lines = rows(t, fmt, blocks, direction, alignment, spec)
+    let out = ""
+    match direction {
+        .BottomUp => {
+            let i = lines.len()
+            while i > 0u64 {
+                i -= 1u64
+                out.push(lines[i])
+                out.push("\n")
+            }
+        }
+        .TopDown => {
+            for line in lines {
+                out.push(line)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}

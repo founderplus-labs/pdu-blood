@@ -1,0 +1,34 @@
+namespace pdu.overlap
+
+/// The physical path when the argument is a folder itself, not a link to one.
+priv fn real_dir(path: pdu.os_name.Name) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    let st_opt: Option<std.sys.CStat> = try { .Some(std.os.lstat_bytes(pdu.os_name.bytes(path).view_of())?) } catch { std.os.Errno { .. } => .None }
+    let .Some(st) = st_opt else { return .None }
+    if (std.sys.stat_mode(st) & 61440u16) != 16384u16 { return .None }
+    pdu.os_name.canonical(path)
+}
+
+/// Remove arguments that overlap: duplicates and subtrees of another argument.
+/// Keeps the containing tree and the first occurrence.
+pub fn remove_overlapping(mut files: Vec<pdu.os_name.Name>) needs { std.sys.Fs, std.os.Libc } {
+    let n = files.len()
+    let real: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(n)
+    for f in files { real.push(real_dir(f)) }
+    let remove: Vec<bool> = Vec.filled(n, false)
+    for li in 0u64..n {
+        for ri in li + 1u64..n {
+            if real[li] is .Some(left) && real[ri] is .Some(right) {
+                if pdu.os_name.within(right, left) {
+                    remove[ri] = true
+                } else if pdu.os_name.within(left, right) {
+                    remove[li] = true
+                }
+            }
+        }
+    }
+    let kept: Vec<pdu.os_name.Name> = Vec.with_capacity<pdu.os_name.Name>(n)
+    for i in 0u64..n {
+        if !remove[i] { kept.push(files[i].clone()) }
+    }
+    files = move kept
+}

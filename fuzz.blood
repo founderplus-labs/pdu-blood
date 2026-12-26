@@ -1,0 +1,304 @@
+namespace pdu.fuzz
+
+// Differential fuzzer: runs an official `pdu` binary and this port on the same random
+// input and compares stdout, stderr and exit code byte for byte.
+//
+//   blood build pdu.fuzz.main -o pdu-fuzz
+//   ./pdu-fuzz MODE OFFICIAL_PDU THIS_PDU WORKDIR FIRST_SEED COUNT
+//
+// MODE is `chart`, `damaged`, `args` or `files`. Both binaries must share a file name,
+// because pdu prints its own name in usage lines. Differences land in WORKDIR/fail.
+
+@derive(Copy, Eq)
+priv enum Mode { Chart, Damaged, Args, Files }
+
+priv struct Case {
+    priv seed: u64
+    priv args: Vec<pdu.os_name.Name>
+    priv input: str
+    priv script: str
+}
+
+/// `Panicked` means the official binary crashed, so there is no reference answer.
+@derive(Copy, Eq)
+priv enum Verdict { Same, Different, Panicked, Unusable }
+
+priv const WAVE: u64 = 16u64
+priv const TIMEOUT_NS: u64 = 20_000_000_000u64
+
+priv fn parse_mode(s: str) -> Option<Mode> {
+    if s == "chart" { return .Some(.Chart) }
+    if s == "damaged" { return .Some(.Damaged) }
+    if s == "args" { return .Some(.Args) }
+    if s == "files" { return .Some(.Files) }
+    .None
+}
+
+/// A shell script that runs `$1` with these arguments and `$2` as its input. A process can only
+/// be started with UTF-8 arguments from here, so the script spells out the bytes.
+priv fn script_for(args: Vec<pdu.os_name.Name>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("exec \"$$1\"")
+    for a in args {
+        out.push_str(" '")
+        for b in pdu.os_name.bytes(a) {
+            if b == 39u8 { out.push_str("'\\''") } else { out.push_byte(b) }
+        }
+        out.push_str("'")
+    }
+    out.push_str(" < \"$$2\"\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn command(program: str, c: Case, workdir: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = [c.script.clone(), program.clone(), c.input.clone()]
+    cmd.cwd = workdir.clone()
+    cmd.timeout_ns = TIMEOUT_NS
+    cmd
+}
+
+priv fn rename(from: str, to: pdu.os_name.Name) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.rename_bytes(std.bytes.of_str(from).view_of(), pdu.os_name.bytes(to).view_of())?
+}
+
+/// Lay out a random directory: files with tied sizes, hardlinks, symlinks, odd names and
+/// sometimes a directory nobody may read. Returns every directory in it.
+priv fn build_files(mut t: std.Tape, root: str) -> Vec<pdu.os_name.Name> needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all(root)?
+    let dirs: Vec<pdu.os_name.Name> = [pdu.os_name.of(root)]
+    let files: Vec<pdu.os_name.Name> = []
+    // Made under a plain name first: some file systems refuse names that are not UTF-8.
+    let fresh = "${root}/new"
+    for i in 0u64..t.uint_span(1u64, 70u64) {
+        let parent = dirs[t.pick(dirs.len())].clone()
+        let raw = pdu.fuzz_gen.name(mut t).replace("/", "_").replace("\0", "_")
+        let path = pdu.os_name.join(parent, pdu.fuzz_gen.broken(mut t, "${i}${raw}"))
+        let kind = t.pick(8u64)
+        let made: bool = try {
+            if kind == 0u64 {
+                std.os.mkdir(fresh, 493u32)?
+            } else if kind == 1u64 && files.len() > 0u64 {
+                std.os.link_bytes(pdu.os_name.bytes(files[t.pick(files.len())]).view_of(), std.bytes.of_str(fresh).view_of())?
+            } else if kind == 2u64 {
+                std.os.symlink("nowhere", fresh)?
+            } else {
+                let body: Vec<u8> = Vec.filled(t.uint_span(0u64, 3u64) * t.uint_span(1u64, 5000u64), 120u8)
+                std.sys.Fs.write(fresh, body)?
+            }
+            true
+        } catch { std.os.Errno { .. } | std.sys.IoError { .. } => false }
+        if !made { continue }
+        let named: bool = try { rename(fresh, path)?; true } catch { std.os.Errno { .. } => false }
+        if !named {
+            path = pdu.os_name.join(parent, pdu.os_name.of("${i}"))
+            rename(fresh, path)?
+        }
+        if kind == 0u64 { dirs.push(path) } else if kind != 2u64 { files.push(path) }
+    }
+    if dirs.len() > 1u64 && t.pick(4u64) == 0u64 {
+        // Made last, so nothing has to be written inside it.
+        std.os.mkdir("${root}/locked", 0u32)?
+    }
+    dirs
+}
+
+priv fn make_case(mode: Mode, seed: u64, workdir: str) -> Case needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let t = std.tape.fresh(seed)
+    let input = "${workdir}/in-${seed % WAVE}.json"
+    let script = "${workdir}/run-${seed % WAVE}.sh"
+    let args: Vec<str> = []
+    if mode == Mode.Files {
+        let root = "f${seed}"
+        let dirs = build_files(mut t, "${workdir}/${root}")?
+        args = pdu.fuzz_gen.chart_options(mut t)
+        let quantity = t.pick(3u64)
+        args.push(if quantity == 0u64 { "--quantity=apparent-size" } else if quantity == 1u64 { "--quantity=block-size" } else { "--quantity=block-count" })
+        if t.bool() { args.push("--deduplicate-hardlinks") }
+        if t.pick(3u64) == 0u64 { args.push("--json-output") }
+        args.push(root.clone())
+        if t.pick(6u64) == 0u64 { args.push("--threads=${t.uint_span(1u64, 9u64)}") }
+        if t.pick(6u64) == 0u64 { args.push("--one-file-system") }
+        if t.pick(6u64) == 0u64 { args.push("--silent-errors") }
+        if t.pick(6u64) == 0u64 { args.push("${root}/") }
+        if t.pick(6u64) == 0u64 { args.push("missing\n${seed}") }
+        let words = pdu.os_name.all(args)
+        for _i in 0u64..t.pick(4u64) {
+            let dir = pdu.os_name.bytes(dirs[t.pick(dirs.len())])
+            words.push(pdu.os_name.from_bytes(dir.view_of()[workdir.len() + 1u64..]))
+        }
+        std.sys.Fs.write(input, std.bytes.of_str(""))?
+        std.sys.Fs.write(script, script_for(words))?
+        return Case { seed, args: move words, input, script }
+    }
+    let text = pdu.fuzz_gen.document(mut t)
+    if mode == Mode.Args {
+        args = pdu.fuzz_gen.arguments(mut t)
+        args.push("--json-input")
+        if t.pick(4u64) == 0u64 { args.reverse() }
+    } else {
+        args = pdu.fuzz_gen.chart_options(mut t)
+        args.push("--json-input")
+    }
+    let body = if mode == Mode.Damaged { pdu.fuzz_gen.damaged(mut t, text) } else { std.bytes.of_str(text) }
+    std.sys.Fs.write(input, body)?
+    let words: Vec<pdu.os_name.Name> = []
+    for a in args { words.push(if mode == Mode.Args { pdu.fuzz_gen.broken(mut t, a) } else { pdu.os_name.of(a) }) }
+    std.sys.Fs.write(script, script_for(words))?
+    Case { seed, args: move words, input, script }
+}
+
+/// pdu lists hardlink paths in random hash order, so order inside `"paths":[..]` is ignored.
+priv fn normalized(raw: Vec<u8>) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let out = ""
+    let first = true
+    for part in text.split("\"paths\":[") {
+        if first {
+            out.push(part)
+            first = false
+            continue
+        }
+        // An empty list closes at once; otherwise a name may hold a bracket of its own.
+        let end = if part.starts_with("]") { 0u64 } else { part.find("\"]") ?? part.len() }
+        let paths: Vec<str> = []
+        let listed = part[0u64..end].clone()
+        for p in listed.split("\",\"") { paths.push(p.replace("\"", "")) }
+        paths.sort()
+        out.push("\"paths\":[")
+        for p in paths { out.push("${p}|") }
+        out.push(part[end..part.len()])
+    }
+    out
+}
+
+/// Where a Rust panic happened and the first word of why, without the text that varies.
+priv fn panic_reason(raw: Vec<u8>) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let at = text.find("panicked at ") ?? text.len()
+    let place = ""
+    let rest = text[at..].clone()
+    for line in rest.split("\n") {
+        if place.len() > 0u64 { return "${place} ${line[0u64..line.floor_char_boundary(std.num.min(line.len(), 40u64))]}" }
+        place = line.clone()
+    }
+    place
+}
+
+/// Lines sorted: scan errors arrive in whatever order the threads hit them.
+priv fn any_order(raw: Vec<u8>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in std.text.from_utf8_lossy(raw).split("\n") { lines.push(line.clone()) }
+    lines.sort()
+    lines
+}
+
+priv fn exited_ok(status: std.sys.Exit) -> bool {
+    let .Code(code) = status else { return false }
+    code == 0u8
+}
+
+/// The official binary stops in the middle of its JSON, and still exits with 0, when a hardlink
+/// path is not UTF-8. The port reports an error instead.
+priv fn cut_off(out: Vec<u8>) -> bool {
+    out.len() > 1u64 && out[0] == 123u8 && out[out.len() - 1u64] != 125u8
+}
+
+priv fn judge(official: std.sys.BytesOutput, ours: std.sys.BytesOutput, mode: Mode) -> Verdict {
+    if ours.timed_out && !official.timed_out { return .Different }
+    if official.timed_out || official.truncated || official.spawn is .Some(_) { return .Unusable }
+    let .Code(code) = official.status else { return .Unusable }
+    if code == 101u8 || cut_off(official.stdout) {
+        // No reference answer, but the port still must not crash.
+        let survived = ours.status is .Code(c) && c != 101u8
+        return if survived { .Panicked } else { .Different }
+    }
+    let same_out = if mode == Mode.Files { normalized(official.stdout) == normalized(ours.stdout) } else { official.stdout == ours.stdout }
+    let same_err = if mode == Mode.Files { any_order(official.stderr) == any_order(ours.stderr) } else { official.stderr == ours.stderr }
+    if official.status == ours.status && same_out && same_err { .Same } else { .Different }
+}
+
+priv fn save(workdir: str, mode: str, c: Case, official: std.sys.BytesOutput, ours: std.sys.BytesOutput) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${workdir}/fail/${mode}-${c.seed}"
+    std.os.mkdir_all(dir)?
+    let line = ""
+    for a in c.args { line.push("${pdu.os_name.debug(a)} ") }
+    std.sys.Fs.write("${dir}/args", std.bytes.of_str(line))?
+    let input = std.sys.Fs.read(c.input)?
+    std.sys.Fs.write("${dir}/input", input)?
+    std.sys.Fs.write("${dir}/official.out", official.stdout)?
+    std.sys.Fs.write("${dir}/official.err", official.stderr)?
+    std.sys.Fs.write("${dir}/ours.out", ours.stdout)?
+    std.sys.Fs.write("${dir}/ours.err", ours.stderr)?
+}
+
+priv fn campaign(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let mode = if argv.len() == 6u64 { parse_mode(argv[0]) } else { Option<Mode>.None }
+    let .Some(m) = mode else {
+        std.sys.Stdio.eprintln("usage: pdu-fuzz chart|damaged|args|files OFFICIAL_PDU THIS_PDU WORKDIR FIRST_SEED COUNT")
+        return 2u8
+    }
+    let workdir = argv[3].clone()
+    std.os.mkdir_all(workdir)?
+    let seed = std.num.parse_u64(argv[4]) ?? 0u64
+    let end = seed + (std.num.parse_u64(argv[5]) ?? 0u64)
+    let same = 0u64
+    let different = 0u64
+    let panicked = 0u64
+    let unusable = 0u64
+    let errors = 0u64
+    let reasons: Vec<str> = []
+    while seed < end {
+        let cases: Vec<Case> = []
+        let cmds: Vec<std.sys.Command> = []
+        for s in seed..std.num.min(end, seed + WAVE) {
+            let c = make_case(m, s, workdir)?
+            cmds.push(command(argv[1], c, workdir))
+            cmds.push(command(argv[2], c, workdir))
+            cases.push(move c)
+        }
+        let outs = std.sys.run_capture_batch(cmds, 8u64)?
+        for i in 0u64..cases.len() {
+            let official = outs[i * 2u64]
+            let ours = outs[i * 2u64 + 1u64]
+            if !exited_ok(official.status) { errors += 1u64 }
+            match judge(official, ours, m) {
+                .Same => same += 1u64
+                .Panicked => {
+                    panicked += 1u64
+                    let reason = panic_reason(official.stderr)
+                    if !reasons.contains(reason) { reasons.push(reason) }
+                }
+                .Unusable => {
+                    unusable += 1u64
+                    save(workdir, argv[0], cases[i], official, ours)?
+                    std.sys.Stdio.write_out("no reference answer: ${argv[0]} seed ${cases[i].seed}\n")?
+                }
+                .Different => {
+                    different += 1u64
+                    save(workdir, argv[0], cases[i], official, ours)?
+                    std.sys.Stdio.write_out("DIFF ${argv[0]} seed ${cases[i].seed}\n")?
+                }
+            }
+        }
+        seed += cases.len()
+    }
+    for reason in reasons { std.sys.Stdio.write_out("official panic: ${reason}\n")? }
+    std.sys.Stdio.write_out("${argv[0]}: same=${same} different=${different} official_panicked=${panicked} unusable=${unusable} (official exited non-zero in ${errors})\n")?
+    if different == 0u64 && unusable == 0u64 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try { campaign(std.os.args())? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fuzz: file or process error")
+                2u8
+            }
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("fuzz: system call error")
+                2u8
+            }
+        }
+    }
+}

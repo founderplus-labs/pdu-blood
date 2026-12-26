@@ -1,0 +1,502 @@
+namespace pdu.clap
+
+// The parts of clap 4.6 that pdu's command line goes through: tokens, values that wait
+// for the next argument, conflicts, requirements, usage lines and suggestions. The control
+// flow follows clap_builder's parser.rs, validator.rs and usage.rs, because the order in
+// which it finds problems decides which error the user sees.
+
+/// What the text of an option must look like. `Flag` takes no value.
+@derive(Copy, Eq)
+pub enum Kind { Files, Flag, Help, Version, BytesFormat, Quantity, Depth, Uint, Pair, Fraction, Threads }
+
+/// One argument of the command. `short` is 0 when it has none.
+pub struct Spec {
+    pub long: str
+    pub short: u8
+    pub aliases: str
+    pub values: str
+    pub kind: Kind
+}
+
+/// Places in `SPECS`, in declaration order.
+pub const FILES: u64 = 0u64
+pub const JSON_INPUT: u64 = 1u64
+pub const JSON_OUTPUT: u64 = 2u64
+pub const BYTES_FORMAT: u64 = 3u64
+pub const DEDUPLICATE: u64 = 4u64
+pub const ONE_FILE_SYSTEM: u64 = 5u64
+pub const TOP_DOWN: u64 = 6u64
+pub const ALIGN_RIGHT: u64 = 7u64
+pub const QUANTITY: u64 = 8u64
+pub const MAX_DEPTH: u64 = 9u64
+pub const TOTAL_WIDTH: u64 = 10u64
+pub const COLUMN_WIDTH: u64 = 11u64
+pub const MIN_RATIO: u64 = 12u64
+pub const NO_SORT: u64 = 13u64
+pub const SILENT_ERRORS: u64 = 14u64
+pub const PROGRESS: u64 = 15u64
+pub const THREADS: u64 = 16u64
+pub const OMIT_DETAILS: u64 = 17u64
+pub const OMIT_SUMMARY: u64 = 18u64
+priv const HELP: u64 = 19u64
+/// The group clap's derive puts every field in. It has no spec of its own.
+priv const GROUP: u64 = 21u64
+
+priv const SPECS: [Spec; 21] = [
+    Spec { long: "", short: 0u8, aliases: "", values: "[FILES]...", kind: Kind.Files },
+    Spec { long: "json-input", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "json-output", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "bytes-format", short: 98u8, aliases: "", values: "<BYTES_FORMAT>", kind: Kind.BytesFormat },
+    Spec { long: "deduplicate-hardlinks", short: 72u8, aliases: "detect-links dedupe-links", values: "", kind: Kind.Flag },
+    Spec { long: "one-file-system", short: 120u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "top-down", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "align-right", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "quantity", short: 113u8, aliases: "", values: "<QUANTITY>", kind: Kind.Quantity },
+    Spec { long: "max-depth", short: 100u8, aliases: "depth", values: "<MAX_DEPTH>", kind: Kind.Depth },
+    Spec { long: "total-width", short: 119u8, aliases: "width", values: "<TOTAL_WIDTH>", kind: Kind.Uint },
+    Spec { long: "column-width", short: 0u8, aliases: "", values: "<TREE_WIDTH> <BAR_WIDTH>", kind: Kind.Pair },
+    Spec { long: "min-ratio", short: 109u8, aliases: "", values: "<MIN_RATIO>", kind: Kind.Fraction },
+    Spec { long: "no-sort", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "silent-errors", short: 115u8, aliases: "no-errors", values: "", kind: Kind.Flag },
+    Spec { long: "progress", short: 112u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "threads", short: 0u8, aliases: "", values: "<THREADS>", kind: Kind.Threads },
+    Spec { long: "omit-json-shared-details", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "omit-json-shared-summary", short: 0u8, aliases: "", values: "", kind: Kind.Flag },
+    Spec { long: "help", short: 104u8, aliases: "", values: "", kind: Kind.Help },
+    Spec { long: "version", short: 86u8, aliases: "", values: "", kind: Kind.Version },
+]
+
+/// Why parsing ended early.
+pub enum Stop {
+    HelpShort
+    HelpLong
+    Version
+    Failed { message: str }
+}
+
+/// An argument whose values are still being collected.
+priv struct Pending {
+    priv id: u64
+    priv values: Vec<pdu.os_name.Name>
+}
+
+/// What was seen so far: argument ids in the order they first took effect.
+priv struct Seen {
+    priv ids: Vec<u64>
+    priv pending: Option<Pending>
+}
+
+priv fn takes_value(kind: Kind) -> bool {
+    kind != Kind.Flag && kind != Kind.Help && kind != Kind.Version
+}
+
+/// An argument as error messages name it.
+priv fn display(id: u64) -> str {
+    if id == FILES { return "[FILES]..." }
+    if SPECS[id].values.len() == 0u64 { return "--${SPECS[id].long}" }
+    "--${SPECS[id].long} ${SPECS[id].values}"
+}
+
+priv fn possible_values(kind: Kind) -> Vec<str> {
+    if kind == Kind.BytesFormat { return ["plain", "metric", "binary"] }
+    if kind == Kind.Quantity { return ["apparent-size", "block-size", "block-count"] }
+    []
+}
+
+/// Assemble an error the way clap prints it. `usage` may be empty.
+priv fn failed(message: str, usage: str) -> Stop {
+    let full = "error: ${message}"
+    if usage.len() > 0u64 { full.push("\n\n${usage}") }
+    full.push("\n\nFor more information, try '--help'.")
+    Stop.Failed { message: full }
+}
+
+priv const GENERAL_USAGE: str = "Usage: pdu [OPTIONS] [FILES]..."
+
+priv fn listed(kind: Kind) -> str {
+    let names = possible_values(kind)
+    if names.len() == 0u64 { return "" }
+    "\n  [possible values: ${std.text.join(names, ", ")}]"
+}
+
+/// The usage line for a set of arguments, options first, each once.
+priv fn usage(used: Vec<u64>) -> str {
+    if used.len() == 0u64 { return GENERAL_USAGE.clone() }
+    let grouped = used.contains(GROUP)
+    let shown: Vec<u64> = []
+    let out = "Usage: pdu"
+    for id in used {
+        if id == GROUP || id == FILES || shown.contains(id) { continue }
+        if grouped && id < HELP { continue }
+        shown.push(id)
+        out.push(" ${display(id)}")
+    }
+    if grouped {
+        out.push(" <FILES")
+        for id in 1u64..HELP { out.push("|${display(id)}") }
+        out.push(">")
+    } else if used.contains(FILES) {
+        out.push(" <FILES>...")
+    } else {
+        out.push(" [FILES]...")
+    }
+    out
+}
+
+/// strsim's Jaro similarity.
+priv fn jaro(left: str, right: str) -> f64 {
+    let a = pdu.rust_text.scalars(left)
+    let b = pdu.rust_text.scalars(right)
+    if a.len() == 0u64 && b.len() == 0u64 { return 1.0 }
+    if a.len() == 0u64 || b.len() == 0u64 { return 0.0 }
+    let half = std.num.max(a.len(), b.len()) / 2u64
+    let reach = if half > 0u64 { half - 1u64 } else { 0u64 }
+    let a_hit: Vec<bool> = Vec.filled(a.len(), false)
+    let b_hit: Vec<bool> = Vec.filled(b.len(), false)
+    let matches = 0u64
+    for i in 0u64..a.len() {
+        let low = if i > reach { i - reach } else { 0u64 }
+        for j in low..std.num.max(low, std.num.min(b.len(), i + reach + 1u64)) {
+            if a[i] == b[j] && !b_hit[j] {
+                a_hit[i] = true
+                b_hit[j] = true
+                matches += 1u64
+                break
+            }
+        }
+    }
+    if matches == 0u64 { return 0.0 }
+    let moved = 0u64
+    let j = 0u64
+    for i in 0u64..a.len() {
+        if !a_hit[i] { continue }
+        while !b_hit[j] { j += 1u64 }
+        if a[i] != b[j] { moved += 1u64 }
+        j += 1u64
+    }
+    let m = std.u64.to_f64(matches)
+    let in_order = std.u64.to_f64(matches - moved / 2u64)
+    (m / std.u64.to_f64(a.len()) + m / std.u64.to_f64(b.len()) + in_order / m) / 3.0
+}
+
+/// The closest candidate above clap's threshold; the later one wins a tie.
+priv fn did_you_mean(text: str, candidates: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let score = 0.7
+    for c in candidates {
+        let s = jaro(text, c)
+        if s > 0.7 && s >= score {
+            score = s
+            best = .Some(c.clone())
+        }
+    }
+    best
+}
+
+priv fn long_names(id: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    if id == FILES { return names }
+    names.push(SPECS[id].long.clone())
+    for alias in SPECS[id].aliases.split(" ") {
+        if alias.len() > 0u64 { names.push(alias.clone()) }
+    }
+    names
+}
+
+priv fn find_long(name: str) -> Option<u64> {
+    for id in 1u64..SPECS.len {
+        for known in long_names(id) {
+            if known == name { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn find_short(c: str) -> Option<u64> {
+    if c.len() != 1u64 { return .None }
+    for id in 1u64..SPECS.len {
+        if SPECS[id].short != 0u8 && SPECS[id].short == c.byte(0u64) { return .Some(id) }
+    }
+    .None
+}
+
+/// Note that an argument took effect. The derived group appears with its first member.
+priv fn start(mut seen: Seen, id: u64) {
+    if !seen.ids.contains(id) { seen.ids.push(id) }
+    if id < HELP && !seen.ids.contains(GROUP) { seen.ids.push(GROUP) }
+}
+
+/// Forget `id`; true when it had been given already.
+priv fn forget(mut seen: Seen, id: u64) -> bool {
+    let kept: Vec<u64> = []
+    for other in seen.ids {
+        if other != id { kept.push(other) }
+    }
+    let was_given = kept.len() < seen.ids.len()
+    seen.ids = move kept
+    was_given
+}
+
+priv fn repeated(id: u64) -> Stop {
+    failed("the argument '${display(id)}' cannot be used multiple times", GENERAL_USAGE)
+}
+
+/// The error for a value the argument does not accept.
+priv fn rejected(id: u64, value: str, reason: str) -> Stop {
+    let kind = SPECS[id].kind
+    let names = possible_values(kind)
+    if value.len() == 0u64 && (id == FILES || names.len() > 0u64) {
+        return failed("a value is required for '${display(id)}' but none was supplied${listed(kind)}", "")
+    }
+    let message = "invalid value '${value}' for '${display(id)}'"
+    if names.len() == 0u64 { return failed("${message}: ${reason}", "") }
+    message.push(listed(kind))
+    if did_you_mean(value, names) is .Some(name) { message.push("\n\n  tip: a similar value exists: '${name}'") }
+    failed(message, "")
+}
+
+/// Apply an argument together with all of its values.
+priv fn apply(mut seen: Seen, mut out: pdu.args.Options, id: u64, values: Vec<pdu.os_name.Name>) fails { Stop } {
+    let kind = SPECS[id].kind
+    if values.len() == 0u64 { fail failed("a value is required for '${display(id)}' but none was supplied${listed(kind)}", "") }
+    if kind == Kind.Pair && values.len() != 2u64 {
+        let verb = if values.len() > 1u64 { "were" } else { "was" }
+        fail failed("2 values required for '${display(id)}' but ${values.len()} ${verb} provided", GENERAL_USAGE)
+    }
+    if kind != Kind.Files && kind != Kind.Pair && forget(mut seen, id) { fail repeated(id) }
+    start(mut seen, id)
+    for value in values {
+        let shown = pdu.os_name.lossy(value)
+        if kind == Kind.Files {
+            if shown.len() == 0u64 { fail rejected(id, shown, "") }
+            out.files.push(value.clone())
+            continue
+        }
+        // An enumerated option lists its choices for any wrong value; the others name the encoding.
+        if pdu.os_name.as_text(value) is .None && possible_values(kind).len() == 0u64 {
+            fail failed("invalid UTF-8 was detected in one or more arguments", GENERAL_USAGE)
+        }
+        if pdu.args.accept(mut out, id, shown) is .Err(reason) { fail rejected(id, shown, reason) }
+    }
+}
+
+/// Finish the argument that was still collecting values, if any.
+priv fn settle(mut seen: Seen, mut out: pdu.args.Options) fails { Stop } {
+    match std.mem.replace(mut seen.pending, .None) {
+        .Some(p) => apply(mut seen, mut out, p.id, p.values)?
+        .None => {}
+    }
+}
+
+/// Settle before reporting an unknown argument, which outranks a problem found here.
+priv fn settle_quietly(mut seen: Seen, mut out: pdu.args.Options) {
+    let result: Result<(), Stop> = try { settle(mut seen, mut out)? }
+    let _ = result
+}
+
+priv fn raise_flag(mut seen: Seen, mut out: pdu.args.Options, id: u64, long: bool) fails { Stop } {
+    settle(mut seen, mut out)?
+    let kind = SPECS[id].kind
+    if kind == Kind.Help { fail if long { Stop.HelpLong } else { Stop.HelpShort } }
+    if kind == Kind.Version { fail Stop.Version }
+    if forget(mut seen, id) { fail repeated(id) }
+    start(mut seen, id)
+    pdu.args.raise(mut out, id)
+}
+
+/// An option was named: take its attached value, or wait for the next tokens.
+priv fn open_option(mut seen: Seen, mut out: pdu.args.Options, id: u64, attached: Option<pdu.os_name.Name>) -> bool fails { Stop } {
+    settle(mut seen, mut out)?
+    if attached is .Some(value) {
+        apply(mut seen, mut out, id, [value.clone()])?
+        return false
+    }
+    seen.pending = .Some(Pending { id, values: [] })
+    true
+}
+
+priv fn pass_tip(shown: str) -> str { "\n\n  tip: to pass '${shown}' as a value, use '-- ${shown}'" }
+
+priv fn unknown_long(mut seen: Seen, name: str) -> Stop {
+    let known: Vec<str> = []
+    for id in 1u64..SPECS.len {
+        for long in long_names(id) { known.push(long.clone()) }
+    }
+    let message = "unexpected argument '--${name}' found"
+    if did_you_mean(name, known) is .Some(close) {
+        message.push("\n\n  tip: a similar argument exists: '--${close}'")
+        if find_long(close) is .Some(id) { start(mut seen, id) }
+    } else {
+        message.push(pass_tip("--${name}"))
+    }
+    let used: Vec<u64> = []
+    for id in seen.ids {
+        if id != GROUP { used.push(id) }
+    }
+    failed(message, usage(used))
+}
+
+/// Bytes `from..to` of an argument.
+priv fn part(token: Vec<u8>, from: u64, to: u64) -> pdu.os_name.Name { pdu.os_name.from_bytes(token.view_of()[from..to]) }
+
+/// `--name` or `--name=value`. True when the option waits for a value.
+priv fn long(mut seen: Seen, mut out: pdu.args.Options, token: Vec<u8>) -> bool fails { Stop } {
+    let split = 2u64
+    while split < token.len() && token[split] != 61u8 { split += 1u64 }
+    let name = pdu.os_name.lossy(part(token, 2u64, split))
+    let attached: Option<pdu.os_name.Name> = if split < token.len() { .Some(part(token, split + 1u64, token.len())) } else { .None }
+    let .Some(id) = find_long(name) else {
+        settle_quietly(mut seen, mut out)
+        fail unknown_long(mut seen, name)
+    }
+    if takes_value(SPECS[id].kind) { return open_option(mut seen, mut out, id, attached)? }
+    if attached is .Some(value) {
+        let used = seen.ids.clone()
+        used.push(id)
+        fail failed("unexpected value '${pdu.os_name.lossy(value)}' for '${display(id)}' found; no more were expected", usage(used))
+    }
+    raise_flag(mut seen, mut out, id, true)?
+    false
+}
+
+/// `-abc`: flags, then perhaps an option with the rest as its value.
+priv fn short(mut seen: Seen, mut out: pdu.args.Options, token: Vec<u8>) -> bool fails { Stop } {
+    let valid = pdu.os_name.valid_prefix(token.view_of())
+    let at = 1u64
+    while at < token.len() {
+        let end = at + 1u64
+        while end < valid && token[end] & 192u8 == 128u8 { end += 1u64 }
+        // Nothing after a broken sequence can be read as letters: clap names all of it.
+        let letter = pdu.os_name.lossy(part(token, at, if at < valid { end } else { token.len() }))
+        let .Some(id) = find_short(letter) else {
+            settle_quietly(mut seen, mut out)
+            fail failed("unexpected argument '-${letter}' found${pass_tip("-${letter}")}", GENERAL_USAGE)
+        }
+        if takes_value(SPECS[id].kind) {
+            if end == token.len() { return open_option(mut seen, mut out, id, .None)? }
+            let from = if token[end] == 61u8 { end + 1u64 } else { end }
+            return open_option(mut seen, mut out, id, .Some(part(token, from, token.len())))?
+        }
+        raise_flag(mut seen, mut out, id, false)?
+        at = end
+    }
+    false
+}
+
+/// Add a value to the argument being collected; true while it wants more.
+priv fn collect(mut seen: Seen, value: pdu.os_name.Name) -> bool {
+    let .Some(p) = std.mem.replace(mut seen.pending, .None) else { return false }
+    p.values.push(value.clone())
+    let more = SPECS[p.id].kind == Kind.Pair && p.values.len() < 2u64
+    seen.pending = .Some(move p)
+    more
+}
+
+priv fn positional(mut seen: Seen, mut out: pdu.args.Options, value: pdu.os_name.Name) fails { Stop } {
+    let collecting = seen.pending is .Some(p) && p.id == FILES
+    if !collecting {
+        settle(mut seen, mut out)?
+        seen.pending = .Some(Pending { id: FILES, values: [] })
+    }
+    let _ = collect(mut seen, value)
+}
+
+priv fn conflicting(a: u64, b: u64) -> bool {
+    let low = std.num.min(a, b)
+    let high = std.num.max(a, b)
+    if low == JSON_INPUT { return high == QUANTITY || high == DEDUPLICATE || high == ONE_FILE_SYSTEM }
+    low == TOTAL_WIDTH && high == COLUMN_WIDTH
+}
+
+/// Given arguments that cannot stand next to `id`, in the order they were given.
+priv fn conflicts_of(ids: Vec<u64>, id: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for other in ids {
+        if conflicting(id, other) { found.push(other) }
+    }
+    found
+}
+
+priv fn needs_both(id: u64) -> bool { id == OMIT_DETAILS || id == OMIT_SUMMARY }
+
+priv fn check_conflicts(ids: Vec<u64>) fails { Stop } {
+    for id in ids {
+        let others = conflicts_of(ids, id)
+        if others.len() == 0u64 { continue }
+        let kept: Vec<u64> = []
+        for other in ids {
+            if !others.contains(other) { kept.push(other) }
+        }
+        let used: Vec<u64> = []
+        for other in kept {
+            if !needs_both(other) { continue }
+            for need in [JSON_OUTPUT, DEDUPLICATE] {
+                if !kept.contains(need) && !others.contains(need) { used.push(need) }
+            }
+        }
+        for other in kept { used.push(other) }
+        let message = "the argument '${display(id)}' cannot be used with"
+        if others.len() == 1u64 {
+            message.push(" '${display(others[0])}'")
+        } else {
+            message.push(":")
+            for other in others { message.push("\n  ${display(other)}") }
+        }
+        fail failed(message, usage(used))
+    }
+}
+
+priv fn check_required(ids: Vec<u64>) fails { Stop } {
+    let used: Vec<u64> = []
+    for id in ids {
+        if needs_both(id) && used.len() == 0u64 { used = [JSON_OUTPUT, DEDUPLICATE] }
+    }
+    let missing = false
+    let message = "the following required arguments were not provided:"
+    for need in used {
+        if ids.contains(need) { continue }
+        message.push("\n  ${display(need)}")
+        // A need that a given argument rules out is listed, but is no failure by itself.
+        if conflicts_of(ids, need).len() == 0u64 { missing = true }
+    }
+    if !missing { return }
+    for id in ids { used.push(id) }
+    fail failed(message, usage(used))
+}
+
+/// Read the command line (without the program name) into `out`.
+pub fn parse(args: Vec<pdu.os_name.Name>, mut out: pdu.args.Options) fails { Stop } {
+    let seen = Seen { ids: [], pending: .None }
+    let waiting = false
+    let trailing = false
+    for arg in args {
+        if !trailing {
+            // Broken bytes never change how an argument starts.
+            let token = pdu.os_name.lossy(arg)
+            if token == "--" {
+                trailing = true
+                continue
+            }
+            if token.starts_with("--") {
+                waiting = long(mut seen, mut out, pdu.os_name.bytes(arg))?
+                continue
+            }
+            if token.starts_with("-") && token.len() > 1u64 {
+                waiting = short(mut seen, mut out, pdu.os_name.bytes(arg))?
+                continue
+            }
+            if waiting {
+                waiting = collect(mut seen, arg)
+                continue
+            }
+        }
+        positional(mut seen, mut out, arg)?
+    }
+    settle(mut seen, mut out)?
+    let ids: Vec<u64> = []
+    for id in seen.ids {
+        if id != GROUP { ids.push(id) }
+    }
+    check_conflicts(ids)?
+    check_required(ids)?
+}

@@ -1,0 +1,178 @@
+namespace pdu.core_tests
+
+priv fn sample() -> pdu.tree.Tree {
+    let kids: Vec<pdu.tree.Tree> = []
+    kids.push(pdu.tree.file("a", 100u64))
+    kids.push(pdu.tree.file("b", 50u64))
+    pdu.tree.dir("root", 10u64, move kids)
+}
+
+test "encode simple json" {
+    let t = sample()
+    let groups: Vec<pdu.hardlink.Group> = []
+    let s = try { pdu.json.encode(t, false, groups, pdu.json.SharedFlags { details: true, summary: true })? } catch { pdu.json.NotUtf8 { .. } => "ERR" }
+    assert s == "{\"schema-version\":\"2026-04-02\",\"pdu\":\"0.24.1\",\"unit\":\"bytes\",\"tree\":{\"name\":\"root\",\"size\":160,\"children\":[{\"name\":\"a\",\"size\":100,\"children\":[]},{\"name\":\"b\",\"size\":50,\"children\":[]}]}}"
+}
+
+test "json roundtrip" {
+    let t = sample()
+    let groups: Vec<pdu.hardlink.Group> = []
+    let s = try { pdu.json.encode(t, false, groups, pdu.json.SharedFlags { details: true, summary: true })? } catch { pdu.json.NotUtf8 { .. } => "ERR" }
+    match pdu.json.parse_bytes(std.bytes.of_str(s)) {
+        .Ok { data } => {
+            let out = try { pdu.json.encode(data.tree, false, [], pdu.json.SharedFlags { details: true, summary: true })? } catch { pdu.json.NotUtf8 { .. } => "ERR" }
+            assert out == s
+        }
+        .Err { failure } => {
+            dbg(failure.message)
+            assert false
+        }
+    }
+}
+
+test "parse bad json" {
+    match pdu.json.parse_bytes(std.bytes.of_str("{not json")) {
+        .Ok { data } => { let _ = data; assert false }
+        .Err { failure } => {
+            assert failure.code == 3u8
+        }
+    }
+}
+
+test "scan missing path" {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        let paths = pdu.os_name.all(["/nonexistent-pdu-path-xyz"])
+        let cfg = pdu.fs_scan.Config { quantity: .ApparentSize, one_file_system: false, max_depth: 3u64, dedupe: false, min_ratio: 0.0 }
+        let prog = pdu.progress.new(pdu.progress.Mode { enabled: false, silent_errors: false })
+        let out = pdu.fs_scan.scan_roots(paths, cfg, 2u64, mut prog)
+        dbg(out.errors.len())
+        assert out.errors.len() == 1u64
+        assert out.tree.size == 0u64
+    }
+}
+
+test "parse cols from winsize show" {
+    assert pdu.parse_cols("Winsize { rows: 30, cols: 120, x_pixels: 840, y_pixels: 450 }") == 120u64
+    assert pdu.parse_cols("Winsize { rows: 30, cols: 80, x_pixels: 0, y_pixels: 0 }") == 80u64
+    assert pdu.parse_cols("nothing") == 0u64
+}
+
+test "cull and sort" {
+    let kids: Vec<pdu.tree.Tree> = []
+    kids.push(pdu.tree.file("small", 5u64))
+    kids.push(pdu.tree.file("big", 100u64))
+    kids.push(pdu.tree.file("mid", 50u64))
+    let t = pdu.tree.dir("root", 0u64, move kids)
+    pdu.tree.cull_insignificant(mut t, 0.1f32)
+    assert t.children.len() == 2u64
+    pdu.tree.sort_desc(mut t)
+    assert pdu.os_name.shown(t.children[0].name) == "big"
+    assert pdu.os_name.shown(t.children[1].name) == "mid"
+}
+
+test "dedup json details roundtrip" {
+    let t = sample()
+    let paths = pdu.os_name.all(["root/a", "root/b"])
+    let groups: Vec<pdu.hardlink.Group> = []
+    groups.push(pdu.hardlink.Group { ino: 42u64, dev: 7u64, size: 100u64, links: 2u64, paths: move paths })
+    let s = try { pdu.json.encode(t, false, groups, pdu.json.SharedFlags { details: true, summary: true })? } catch { pdu.json.NotUtf8 { .. } => "ERR" }
+    match pdu.json.parse_bytes(std.bytes.of_str(s)) {
+        .Ok { data } => {
+            assert data.details.len() == 1u64
+            assert data.details[0].ino == 42u64 && data.details[0].paths.len() == 2u64
+            match data.summary {
+                .Some(sm) => assert sm.inodes == 1u64 && sm.shared_size == 100u64,
+                .None => assert false,
+            }
+            let summary_text = pdu.hardlink.summary_text(data.summary ?? pdu.hardlink.Summary { inodes: 0u64, exclusive_inodes: 0u64, all_links: 0u64, detected_links: 0u64, exclusive_links: 0u64, shared_size: 0u64, exclusive_shared_size: 0u64 }, false, .Metric)
+            assert summary_text.len() > 0u64
+        }
+        .Err { failure } => {
+            dbg(failure.message)
+            assert false
+        }
+    }
+}
+
+test "blocks json roundtrip" {
+    let t = sample()
+    let groups: Vec<pdu.hardlink.Group> = []
+    let s = try { pdu.json.encode(t, true, groups, pdu.json.SharedFlags { details: false, summary: false })? } catch { pdu.json.NotUtf8 { .. } => "ERR" }
+    assert s.contains("\"unit\":\"blocks\"")
+    match pdu.json.parse_bytes(std.bytes.of_str(s)) {
+        .Ok { data } => {
+            assert data.blocks
+            assert data.tree.size == 160u64
+        }
+        .Err { failure } => {
+            dbg(failure.message)
+            assert false
+        }
+    }
+}
+
+test "progress text" {
+    assert pdu.progress.text(7u64, 6424u64, 0u64, 0u64, 0u64) == "(scanned 7, total 6424)"
+    assert pdu.progress.text(7u64, 6424u64, 2u64, 2500u64, 1u64) == "(scanned 7, total 6424, linked 2, shared 2500, erred 1)"
+}
+
+test "json error texts and locations" {
+    let bad_schema = "{\"schema-version\":\"1999-01-01\",\"unit\":\"bytes\",\"tree\":{\"name\":\"r\",\"size\":1,\"children\":[]}}"
+    match pdu.json.parse_bytes(std.bytes.of_str(bad_schema)) {
+        .Err { failure } => {
+            assert failure.code == 3u8
+            assert failure.message.contains("InvalidSchema: \"1999-01-01\"")
+            assert failure.message.contains(" at line 1 column 31")
+        }
+        .Ok { data } => {
+            let _ = data
+            assert false
+        }
+    }
+    let missing = "{\"schema-version\":\"2026-04-02\",\"unit\":\"bytes\",\"tree\":{\"size\":1,\"children\":[]}}"
+    match pdu.json.parse_bytes(std.bytes.of_str(missing)) {
+        .Err { failure } => {
+            assert failure.message.contains("missing field `name`")
+            assert failure.message.contains(" at line 1 column 78")
+        }
+        .Ok { data } => {
+            let _ = data
+            assert false
+        }
+    }
+    let broken = "{not json"
+    match pdu.json.parse_bytes(std.bytes.of_str(broken)) {
+        .Err { failure } => {
+            assert failure.message == "DeserializationFailure: key must be a string at line 1 column 2"
+        }
+        .Ok { data } => {
+            let _ = data
+            assert false
+        }
+    }
+    let big = "{\"schema-version\":\"2026-04-02\",\"unit\":\"bytes\",\"tree\":{\"name\":\"r\",\"size\":1,\"children\":[{\"name\":\"c\",\"size\":5,\"children\":[]}]}}"
+    match pdu.json.parse_bytes(std.bytes.of_str(big)) {
+        .Err { failure } => {
+            assert failure.code == 5u8
+            assert failure.message == "InvalidInputReflection: ExcessiveChildren: \"r\" (Bytes(1)) is less than a child named \"c\" (Bytes(5))"
+        }
+        .Ok { data } => {
+            let _ = data
+            assert false
+        }
+    }
+}
+
+test "sizes on an exact tie round to even" {
+    assert pdu.bytes_format.format_bytes(1280u64, .Binary) == "1.2K"
+    assert pdu.bytes_format.format_bytes(1250u64, .Metric) == "1.2K"
+    assert pdu.bytes_format.format_bytes(1536u64, .Binary) == "1.5K"
+}
+
+test "width follows emoji and script sequences" {
+    assert pdu.rust_text.width("日本") == 4u64
+    assert pdu.rust_text.width("👨‍👩‍👧") == 2u64
+    assert pdu.rust_text.width("👍🏽") == 2u64
+    assert pdu.rust_text.width("🇮🇩") == 2u64
+    assert pdu.rust_text.width("e\u{301}") == 1u64
+}

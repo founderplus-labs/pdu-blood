@@ -1,0 +1,227 @@
+namespace pdu
+
+pub fn parse_cols(text: str) -> u64 {
+    let at = (text.find("cols: ")) ?? text.len()
+    if at >= text.len() { return 0u64 }
+    let start = at + 6u64
+    let end = start
+    while end < text.len() {
+        let b = text.byte(end)
+        if b >= 48u8 && b <= 57u8 { end += 1u64 } else { break }
+    }
+    if end == start { return 0u64 }
+    let digits = text[start..end]
+    (std.num.parse_u64(digits)) ?? 0u64
+}
+
+priv fn term_width() -> u64 needs { std.os.Libc } {
+    let fds: [i32; 3] = [1i32, 2i32, 0i32]
+    for fd in fds {
+        let res: Option<str> = try { .Some("${std.os.term_winsize(fd)?}") } catch { std.os.Errno { .. } => .None }
+        if res is .Some(text) {
+            let cols = parse_cols(text)
+            if cols > 0u64 { return cols }
+        }
+    }
+    150u64
+}
+
+priv fn width_spec(options: pdu.args.Options) -> pdu.visualizer.WidthSpec needs { std.os.Libc } {
+    if options.column_width.len() == 2u64 {
+        return .Components { tree_max: options.column_width[0], bar: options.column_width[1] }
+    }
+    .Total { width: options.total_width ?? term_width() }
+}
+
+priv fn write_err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let ok = try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.PoolTasks } {
+        run()
+    }
+}
+
+priv fn program_name() -> str needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(bytes) => {
+            let raw_opt: Option<str> = try { .Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+            let raw = match raw_opt {
+                .Some(t) => t,
+                .None => ""
+            }
+            let parts = raw.split("/")
+            let name = ""
+            for part in parts {
+                if part.len() > 0u64 {
+                    name = part.clone()
+                }
+            }
+            if name.len() > 0u64 { name } else { "pdu" }
+        }
+        .None => "pdu"
+    }
+}
+
+priv fn with_program(text: str, program: str) -> str {
+    text.replace("Usage: pdu ", "Usage: ${program} ")
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.Tasks } {
+    let argv: Vec<pdu.os_name.Name> = []
+    for arg in std.os.args_bytes() { argv.push(pdu.os_name.from_bytes(arg.view_of())) }
+    let prog = program_name()
+    match pdu.args.parse(argv) {
+        .HelpShort => {
+            write_out(pdu.help.short_help(prog))
+            0u8
+        }
+        .HelpLong => {
+            write_out(pdu.help.long_help(prog))
+            0u8
+        }
+        .Version => {
+            write_out("pdu ${pdu.help.VERSION}\n")
+            0u8
+        }
+        .Error { message } => {
+            write_err_line(with_program(message, prog))
+            2u8
+        }
+        .Run { options } => execute(mut options)
+    }
+}
+
+priv fn execute(mut options: pdu.args.Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, pdu.mac_list.BulkSys, std.tasks.Tasks } {
+    let direction: pdu.visualizer.Direction = if options.top_down { pdu.visualizer.Direction.TopDown } else { pdu.visualizer.Direction.BottomUp }
+    let alignment: pdu.visualizer.BarAlignment = if options.align_right { pdu.visualizer.BarAlignment.Right } else { pdu.visualizer.BarAlignment.Left }
+    let spec = width_spec(options)
+    if options.json_input {
+        return run_json_input(options, direction, alignment, spec)
+    }
+    let blocks = match options.quantity {
+        .BlockCount => true
+        _ => false
+    }
+    // Before the arguments change: pdu looks for disks under the ones that were typed.
+    let workers = workers_for(options)
+    if options.deduplicate_hardlinks && options.files.len() > 1u64 {
+        pdu.overlap.remove_overlapping(mut options.files)
+    }
+    if options.files.len() == 0u64 {
+        options.files.push(pdu.os_name.of("."))
+    }
+    let cfg = pdu.fs_scan.Config {
+        quantity: options.quantity,
+        one_file_system: options.one_file_system,
+        max_depth: options.max_depth,
+        dedupe: options.deduplicate_hardlinks,
+        min_ratio: options.min_ratio,
+    }
+    let is_single = options.files.len() == 1u64
+    let progress = pdu.progress.new(pdu.progress.Mode { enabled: options.progress, silent_errors: options.silent_errors })
+    let scan = pdu.fs_scan.scan_roots(options.files, cfg, workers, mut progress)
+    pdu.progress.finish(mut progress)
+    let registry = pdu.hardlink.registry_new()
+    for rec in move scan.records { pdu.hardlink.registry_add(mut registry, rec) }
+    let tree = scan.tree
+    if !options.no_sort {
+        pdu.tree.sort_desc(mut tree)
+    }
+    if options.deduplicate_hardlinks && registry.groups.len() > 0u64 {
+        let groups = pdu.hardlink.dedup_groups(registry)
+        pdu.hardlink.dedup_tree(mut tree, groups)
+    }
+    if !is_single {
+        tree.name = pdu.os_name.of("(total)")
+    }
+    if options.json_output {
+        let want_details = options.deduplicate_hardlinks && !options.omit_shared_details
+        let want_summary = options.deduplicate_hardlinks && !options.omit_shared_summary
+        try {
+            write_out(pdu.json.encode(tree, blocks, registry.groups.clone(), pdu.json.SharedFlags { details: want_details, summary: want_summary })?)
+            0u8
+        } catch {
+            pdu.json.NotUtf8 { name } => {
+                std.sys.Stdio.eprintln("[error] SerializationFailure: name is not valid UTF-8: ${pdu.os_name.debug(name)}")
+                2u8
+            }
+        }
+    } else {
+        let text = pdu.visualizer.render(tree, options.bytes_format, blocks, direction, alignment, spec)
+        write_out(text)
+        if options.deduplicate_hardlinks {
+            let summary = pdu.hardlink.summarize(registry.groups)
+            if summary.inodes > 0u64 {
+                write_out(pdu.hardlink.summary_text(summary, blocks, options.bytes_format))
+            }
+        }
+        0u8
+    }
+}
+
+pub fn workers_for(options: pdu.args.Options) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    match options.threads {
+        .Fixed { n } => std.num.max(1u64, n)
+        .Max => std.num.max(1u64, std.tasks.Tasks.width())
+        .Auto => {
+            if pdu.hdd.detect_hdd(options.files) {
+                std.sys.Stdio.eprintln("warning: HDD detected, the thread limit will be set to 1")
+                std.sys.Stdio.eprintln("hint: You can pass --threads=max disable this behavior")
+                return 1u64
+            }
+            std.num.max(1u64, std.tasks.Tasks.width())
+        }
+    }
+}
+
+priv fn run_json_input(
+    options: pdu.args.Options,
+    direction: pdu.visualizer.Direction,
+    alignment: pdu.visualizer.BarAlignment,
+    spec: pdu.visualizer.WidthSpec,
+) -> u8 needs { std.sys.Stdio } {
+    if options.files.len() > 0u64 {
+        std.sys.Stdio.eprintln("[error] JsonInputArgConflict: Arguments exist alongside --json-input")
+        return 4u8
+    }
+    let read: Option<std.bytes.Bytes> = try { .Some(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } catch { std.sys.IoError { .. } => .None }
+    let bytes = match read {
+        .Some(b) => b,
+        .None => {
+            std.sys.Stdio.eprintln("[error] DeserializationFailure: failed to read standard input")
+            return 3u8
+        }
+    }
+    let input = bytes.view_of().to_vec()
+    match pdu.json.parse_bytes(move input) {
+        .Err { failure } => {
+            std.sys.Stdio.eprintln("[error] ${failure.message}")
+            failure.code
+        }
+        .Ok { data } => {
+            let blocks = data.blocks
+            let summary = data.summary
+            let tree = data.tree
+            pdu.tree.retain_depth(mut tree, options.max_depth)
+            pdu.tree.cull_insignificant(mut tree, options.min_ratio)
+            if !options.no_sort {
+                pdu.tree.sort_desc(mut tree)
+            }
+            let rendered = pdu.visualizer.render(tree, options.bytes_format, blocks, direction, alignment, spec)
+            let out = rendered
+            if summary is .Some(s) {
+                out.push(pdu.hardlink.summary_text(s, blocks, options.bytes_format))
+                out.push("\n")
+            }
+            write_out(out)
+            0u8
+        }
+    }
+}

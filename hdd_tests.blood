@@ -1,0 +1,36 @@
+namespace pdu.hdd_tests
+
+test "mounts are read like sysinfo reads them" {
+    let text = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt/my\\040disk ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sdc1 /run/x ext4 rw 0 0\n/dev/sdc1 /run/media/x ext4 rw 0 0\nsysfs /sys sysfs rw 0 0\n"
+    let disks = pdu.hdd.parse_mounts(text)
+    assert disks.len() == 3u64
+    assert disks[0].device == "/dev/sda1" && disks[0].mount_point == "/"
+    assert disks[1].mount_point == "/mnt/my disk"
+    assert disks[2].mount_point == "/run/media/x"
+}
+
+test "block device names" {
+    assert pdu.hdd.parse_block_device_name("/dev/vda1") == .Some("vda")
+    assert pdu.hdd.parse_block_device_name("/dev/sda") == .Some("sda")
+    assert pdu.hdd.parse_block_device_name("/dev/xvda12") == .Some("xvda")
+    assert pdu.hdd.parse_block_device_name("/dev/nvme0n1p1") == .Some("nvme0n1")
+    assert pdu.hdd.parse_block_device_name("/dev/nvme0n1") == .Some("nvme0n1")
+    assert pdu.hdd.parse_block_device_name("/dev/mmcblk0p1") == .Some("mmcblk0")
+    assert pdu.hdd.parse_block_device_name("vda1") == .None
+}
+
+test "sysfs names differ from block device names" {
+    assert pdu.hdd.sysfs_name("/dev/sda1", "/dev/sda1") == .Some("sda")
+    assert pdu.hdd.sysfs_name("/dev/nvme0n1p2", "/dev/nvme0n1p2") == .Some("nvme0n1")
+    // sysinfo does not know Xen partitions, so those are never called rotational.
+    assert pdu.hdd.sysfs_name("/dev/xvda1", "/dev/xvda1") == .Some("xvda1")
+    assert pdu.hdd.sysfs_name("/dev/mapper/vg-lv", "/dev/dm-0") == .None
+    assert pdu.hdd.sysfs_name("/dev/dm-0", "/dev/dm-0") == .Some("dm-0")
+}
+
+test "looking for disks works on this host" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert !pdu.hdd.detect_hdd([])
+        let _ = pdu.hdd.detect_hdd(pdu.os_name.all(["/", "/missing"]))
+    }
+}

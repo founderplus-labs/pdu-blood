@@ -1,0 +1,201 @@
+namespace pdu.os_name
+
+// File names and paths as the operating system stores them. Linux allows any byte but
+// `/` and NUL in a name, so a `str` cannot hold every one of them.
+
+/// A name or path. `Raw` holds only bytes that are not valid UTF-8.
+pub enum Name {
+    Text { text: str }
+    Raw { bytes: Vec<u8> }
+}
+
+pub fn of(text: str) -> Name { Name.Text { text: text.clone() } }
+
+/// Names for plain texts.
+pub fn all(texts: Vec<str>) -> Vec<Name> {
+    let out: Vec<Name> = Vec.with_capacity<Name>(texts.len())
+    for text in texts { out.push(of(text)) }
+    out
+}
+
+pub fn from_bytes(bytes: [u8]) -> Name {
+    let text: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    match text {
+        .Some(t) => Name.Text { text: t }
+        .None => Name.Raw { bytes: copied(bytes) }
+    }
+}
+
+/// An owned copy of some bytes.
+pub fn copied(bytes: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len)
+    b.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn bytes(n: Name) -> Vec<u8> {
+    match n {
+        .Text { text } => std.bytes.of_str(text)
+        .Raw { bytes } => copied(bytes.view_of())
+    }
+}
+
+/// Order by bytes.
+pub fn order(a: Name, b: Name) -> std.Ordering { std.bytes.cmp(bytes(a).view_of(), bytes(b).view_of()) }
+
+/// The name as text, when it is valid UTF-8.
+pub fn as_text(n: Name) -> Option<str> {
+    match n {
+        .Text { text } => .Some(text.clone())
+        .Raw { .. } => .None
+    }
+}
+
+/// The name for the chart: as it is, or quoted with escapes when it is not UTF-8.
+pub fn shown(n: Name) -> str {
+    match n {
+        .Text { text } => text.clone()
+        .Raw { .. } => debug(n)
+    }
+}
+
+/// The name with every broken sequence replaced by U+FFFD.
+pub fn lossy(n: Name) -> str {
+    match n {
+        .Text { text } => text.clone()
+        .Raw { bytes } => std.text.from_utf8_lossy(bytes.view_of())
+    }
+}
+
+/// The name in quotes, escaped like Rust's `{:?}` of an `OsStr`.
+pub fn debug(n: Name) -> str {
+    match n {
+        .Text { text } => pdu.rust_text.debug(text)
+        .Raw { bytes } => {
+            let out = "\""
+            let at = 0u64
+            while at < bytes.len() {
+                let good = valid_prefix(bytes.view_of()[at..])
+                let text = lossy(from_bytes(bytes.view_of()[at..at + good]))
+                let quoted = pdu.rust_text.debug(text)
+                out.push(quoted[1u64..quoted.len() - 1u64])
+                at += good
+                if at < bytes.len() {
+                    out.push("\\x${hex_digit(bytes[at] >> 4u8)}${hex_digit(bytes[at] & 15u8)}")
+                    at += 1u64
+                }
+            }
+            out.push("\"")
+            out
+        }
+    }
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let at = std.u8.to_u64(n)
+    "0123456789ABCDEF"[at..at + 1u64].clone()
+}
+
+/// How many leading bytes are complete, valid UTF-8.
+pub fn valid_prefix(bytes: [u8]) -> u64 {
+    let at = 0u64
+    while at < bytes.len {
+        let next: Option<u64> = try { .Some(std.bytes.utf8_step(bytes, at)?) } catch { std.Malformed { .. } => .None }
+        let .Some(size) = next else { return at }
+        at += size
+    }
+    at
+}
+
+/// `name` inside the folder `parent`.
+pub fn join(parent: Name, name: Name) -> Name {
+    if parent is .Text { text: p } && name is .Text { text: n } { return Name.Text { text: std.path.join(p, n) } }
+    let all = std.bytes.Bytes.from_vec(bytes(parent))
+    if all.len() > 0u64 && all.byte(all.len() - 1u64) != 47u8 { all.push_byte(47u8) }
+    all.push_bytes(bytes(name).view_of())
+    from_bytes(all.view_of())
+}
+
+/// Where the path component at or after `from` starts and ends; equal when none is left.
+/// Like Rust's `Path::components`: a leading `/` or `.` counts, later `.` and extra `/` do not.
+priv fn component(path: [u8], from: u64) -> (u64, u64) {
+    if from == 0u64 && path.len > 0u64 && path[0] == 47u8 { return (0u64, 1u64) }
+    let start = from
+    loop {
+        while start < path.len && path[start] == 47u8 { start += 1u64 }
+        let end = start
+        while end < path.len && path[end] != 47u8 { end += 1u64 }
+        let dot = end == start + 1u64 && path[start] == 46u8
+        if !dot || start == 0u64 { return (start, end) }
+        start = end
+    }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0u64..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Equal for two paths exactly when Rust's `Path` says they are equal: component by component.
+pub fn key(path: str) -> str {
+    let p = std.bytes.of_str(path)
+    let out = ""
+    let at = 0u64
+    loop {
+        let (start, end) = component(p.view_of(), at)
+        if start == end { return out }
+        out.push(path[start..end])
+        out.push("/")
+        at = end
+    }
+}
+
+/// `path` without the leading components of `prefix`, like Rust's `Path::strip_prefix`.
+pub fn strip_prefix(path: Vec<u8>, prefix: Vec<u8>) -> Option<Vec<u8>> {
+    let p = path.view_of()
+    let q = prefix.view_of()
+    let at = 0u64
+    let done = 0u64
+    loop {
+        let (start, end) = component(p, at)
+        let (want, want_end) = component(q, done)
+        if want == want_end { return .Some(copied(p[start..])) }
+        if !same(p[start..end], q[want..want_end]) { return .None }
+        at = end
+        done = want_end
+    }
+}
+
+/// The physical path of a folder, or of whatever `std.path.resolve` can follow. A name that is
+/// not UTF-8 is asked from the kernel through `/proc`, so it stays unknown without one.
+pub fn canonical(n: Name) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    if n is .Text { text } {
+        let resolved: Option<str> = try { .Some(std.path.resolve(text)?) } catch { std.sys.IoError { .. } => .None }
+        if resolved is .Some(path) { return .Some(std.bytes.of_str(path)) }
+    }
+    if !std.os.linux() { return .None }
+    try {
+        let dir = std.os.DirFd.open_dir_bytes(bytes(n).view_of())?
+        defer std.os.DirFd.close_quiet(move dir)
+        link_target("/proc/self/fd/${dir.raw_fd()}")
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// What the symbolic link at the absolute path `link` points to.
+pub fn link_target(link: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    try {
+        let root = std.os.DirFd.open_dir("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        let target: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let size = std.os.readlinkat(root, link, mut target)?
+        .Some(copied(target.view_of()[0u64..size]))
+    } catch { std.os.Errno { .. } => .None }
+}
+
+/// Is `path` the folder `base` or something inside it?
+pub fn within(path: Vec<u8>, base: Vec<u8>) -> bool {
+    strip_prefix(path, base) is .Some(_)
+}

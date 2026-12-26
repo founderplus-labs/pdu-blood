@@ -1,0 +1,544 @@
+namespace pdu.fs_scan
+
+// The walk. A worker takes one folder, asks for the size of each entry through the open folder
+// (no path to look up again), and goes on with the folders inside it. As soon as another worker
+// has nothing to do, it hands the folders it still has back to the queue. One task puts the
+// answers together while the workers go on, so nobody waits for the slowest folder.
+
+/// Room for one answer of the system when it lists a folder.
+priv const LIST_CHUNK: u64 = 32768u64
+/// Entries a worker looks at before it hands the rest back.
+priv const TASK_ENTRIES: u64 = 4096u64
+/// The same while other workers have nothing to do.
+priv const SPREAD_ENTRIES: u64 = 64u64
+/// A folder with more entries than this is shared between workers, in pieces of PIECE.
+priv const LARGE: u64 = 2048u64
+priv const PIECE: u64 = 512u64
+/// The longest wait for an answer before the progress meter gets a look, in nanoseconds.
+priv const METER_WAIT: u64 = 20_000_000u64
+/// Longer paths go to the system whole, because it refuses them past a limit and pdu reports that.
+priv const LONG_PATH: u64 = 1000u64
+priv const NO_PARENT: u64 = std.u64.MAX
+
+/// Settings for one scan.
+@derive(Copy)
+pub struct Config {
+    pub quantity: pdu.args.Quantity
+    pub one_file_system: bool
+    pub max_depth: u64
+    pub dedupe: bool
+    /// Entries smaller than this part of the whole are left out of the tree.
+    pub min_ratio: f32
+}
+
+/// A folder to read. `node` collects its size.
+pub struct Folder {
+    pub node: u64
+    pub path: Vec<u8>
+    pub depth: u64
+    pub root_dev: Option<u64>
+}
+
+/// Names of entries in one buffer, each followed by the NUL the system wants to see.
+pub struct Names {
+    pub bytes: std.bytes.Bytes
+    pub ends: Vec<u64>
+}
+
+/// Entries of a large folder that still need a size. `first` is the node of the first one, when
+/// they have nodes of their own.
+pub struct Piece {
+    pub folder: Folder
+    pub names: Names
+    pub first: Option<u64>
+}
+
+pub enum Work {
+    Read { folder: Folder }
+    Measure { piece: Piece }
+}
+
+/// An entry the chart may show. Its children stand next to each other, after it.
+pub struct Node {
+    pub name: pdu.os_name.Name
+    pub size: u64
+    pub parent: u64
+    pub first: u64
+    pub count: u64
+}
+
+/// What a worker found for one work item. For a folder, `start` is its node in the whole scan and
+/// the nodes here are numbered from 0, which stands for that folder.
+pub struct Found {
+    pub start: Option<u64>
+    pub nodes: Vec<Node>
+    pub left: Vec<Work>
+    /// Sizes for nodes the scan already has.
+    pub sizes: Vec<(u64, u64)>
+    pub records: Vec<pdu.hardlink.Record>
+    pub errors: Vec<str>
+    pub items: u64
+    pub total: u64
+    pub linked: u64
+    pub shared: u64
+}
+
+/// Everything scanning the roots produced.
+pub struct ScanOutput {
+    pub tree: pdu.tree.Tree
+    pub records: Vec<pdu.hardlink.Record>
+    pub errors: Vec<str>
+    pub items: u64
+    pub total: u64
+    pub linked: u64
+    pub shared: u64
+}
+
+priv fn new_node(move name: pdu.os_name.Name, parent: u64) -> Node { Node { name, size: 0u64, parent, first: 0u64, count: 0u64 } }
+
+priv fn nothing() -> Found {
+    Found { start: .None, nodes: [], left: [], sizes: [], records: [], errors: [], items: 0u64, total: 0u64, linked: 0u64, shared: 0u64 }
+}
+
+priv fn error_line(what: str, path: Vec<u8>, e: std.os.Errno) -> str {
+    "[error] ${what} ${pdu.os_name.debug(pdu.os_name.from_bytes(path.view_of()))}: ${pdu.os_error.text(e)}"
+}
+
+/// What the walk needs to know about an entry.
+@derive(Copy)
+pub struct Facts {
+    pub folder: bool
+    pub dev: u64
+    pub ino: u64
+    pub links: u64
+    pub blocks: i64
+    pub length: i64
+}
+
+priv fn facts_of(st: std.sys.CStat) -> Facts {
+    Facts {
+        folder: (std.sys.stat_mode(st) & 61440u16) == 16384u16,
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        links: std.sys.stat_nlink(st),
+        blocks: std.sys.stat_blocks(st),
+        length: std.sys.stat_size(st),
+    }
+}
+
+priv fn size_of(facts: Facts, q: pdu.args.Quantity) -> u64 {
+    let raw = if q == pdu.args.Quantity.ApparentSize { facts.length } else { facts.blocks }
+    let n = if raw < 0i64 { 0u64 } else { std.i64.to_u64(raw) }
+    if q == pdu.args.Quantity.BlockSize { n * 512u64 } else { n }
+}
+
+/// Count an entry, and note it when it is a hardlink. Returns its size.
+priv fn count(mut found: Found, facts: Facts, path: Vec<u8>, cfg: Config) -> u64 {
+    let size = size_of(facts, cfg.quantity)
+    found.items += 1u64
+    found.total += size
+    if cfg.dedupe && facts.links > 1u64 && !facts.folder {
+        found.records.push(pdu.hardlink.Record {
+            ino: facts.ino,
+            dev: facts.dev,
+            size,
+            links: facts.links,
+            path: pdu.os_name.from_bytes(path.view_of()),
+        })
+        found.linked += facts.links
+        found.shared += size
+    }
+    size
+}
+
+/// Should the walk go into this entry?
+priv fn enters(facts: Facts, root_dev: Option<u64>) -> bool {
+    if !facts.folder { return false }
+    match root_dev {
+        .Some(dev) => facts.dev == dev
+        .None => true
+    }
+}
+
+priv fn child_path(folder: Vec<u8>, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(folder.len() + name.len + 1u64)
+    out.push_bytes(folder.view_of())
+    if folder.len() > 0u64 && folder[folder.len() - 1u64] != 47u8 { out.push_byte(47u8) }
+    out.push_bytes(name)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read a folder: measure its entries and queue the folders among them.
+priv fn read_folder(mut found: Found, mut queue: Vec<Work>, folder: Folder, cfg: Config, mut buf: std.bytes.Bytes) needs { std.os.Libc, pdu.mac_list.BulkSys } {
+    let opened: Result<std.os.DirFd, std.os.Errno> = try { std.os.DirFd.open_dir_bytes(folder.path.view_of())? }
+    match move opened {
+        .Err(e) => found.errors.push(error_line("read_dir", folder.path, e))
+        .Ok(dir) => {
+            let first = found.nodes.len()
+            let rest: Vec<Names> = []
+            let listed: Result<(), std.os.Errno> = try { read_entries(mut found, mut queue, mut rest, folder, dir, cfg, mut buf)? }
+            std.os.DirFd.close_quiet(move dir)
+            if listed is .Err(e) { found.errors.push(error_line("access entry", folder.path, e)) }
+            share(mut found, mut queue, folder, cfg, move rest)
+            if found.nodes.len() > first {
+                found.nodes[folder.node].first = first
+                found.nodes[folder.node].count = found.nodes.len() - first
+            }
+        }
+    }
+}
+
+/// Only entries above the depth limit get a node; the size of the others goes to the last
+/// folder that has one.
+priv fn has_nodes(folder: Folder, cfg: Config) -> bool { folder.depth + 1u64 < cfg.max_depth }
+
+priv fn read_entries(
+    mut found: Found, mut queue: Vec<Work>, mut rest: Vec<Names>, folder: Folder, dir: std.os.DirFd, cfg: Config, mut buf: std.bytes.Bytes,
+) needs { std.os.Libc, pdu.mac_list.BulkSys } fails { std.os.Errno } {
+    if std.os.target() is .MacOs && read_measured(mut found, mut queue, folder, dir, cfg, mut buf)? { return }
+    let cursor = std.os.DirCursor.new()
+    let seen = 0u64
+    while cursor.next(dir, mut buf, LIST_CHUNK)? is .Some(entry) {
+        seen += 1u64
+        if seen > LARGE {
+            put_off(mut rest, buf.view_range(entry.name_off, entry.name_off + entry.name_len))
+        } else {
+            take_entry(mut found, mut queue, folder, dir, cfg, buf, entry.name_off, entry.name_len, .None)
+        }
+    }
+}
+
+/// Read a folder on macOS, with most entries measured by the listing itself. False when this
+/// file system cannot do that, before anything was taken.
+priv fn read_measured(
+    mut found: Found, mut queue: Vec<Work>, folder: Folder, dir: std.os.DirFd, cfg: Config, mut buf: std.bytes.Bytes,
+) -> bool needs { std.os.Libc, pdu.mac_list.BulkSys } fails { std.os.Errno } {
+    let started = false
+    loop {
+        let answer: Result<u64, std.os.Errno> = try { pdu.mac_list.next(dir, mut buf)? }
+        let left = match answer {
+            .Ok(n) => n
+            .Err(e) => {
+                if !started { return false }
+                fail e
+            }
+        }
+        if left == 0u64 { return true }
+        started = true
+        let at = 0u64
+        while left > 0u64 {
+            let (entry, end) = pdu.mac_list.entry(buf.view_of(), at)
+            take_entry(mut found, mut queue, folder, dir, cfg, buf, entry.name_off, entry.name_len, entry.facts)
+            at = end
+            left -= 1u64
+        }
+    }
+}
+
+/// Add one entry of an open folder, asking for its facts unless the listing told them.
+priv fn take_entry(
+    mut found: Found, mut queue: Vec<Work>, folder: Folder, dir: std.os.DirFd, cfg: Config,
+    buf: std.bytes.Bytes, name_off: u64, name_len: u64, known: Option<Facts>,
+) needs { std.os.Libc } {
+    let name = buf.view_range(name_off, name_off + name_len)
+    let node = folder.node
+    if has_nodes(folder, cfg) {
+        node = found.nodes.len()
+        found.nodes.push(new_node(pdu.os_name.from_bytes(name), folder.node))
+    }
+    let got: Result<Facts, std.os.Errno> = try {
+        if folder.path.len() + name_len >= LONG_PATH {
+            facts_of(std.os.lstat_bytes(child_path(folder.path, name).view_of())?)
+        } else if known is .Some(facts) {
+            facts
+        } else {
+            let st = std.sys.zero_stat()
+            dir.fstatat_in(buf, name_off, name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+            facts_of(st)
+        }
+    }
+    match got {
+        .Err(e) => found.errors.push(error_line("symlink_metadata", child_path(folder.path, name), e))
+        .Ok(facts) => {
+            let enter = enters(facts, folder.root_dev)
+            let path: Vec<u8> = if enter || (cfg.dedupe && facts.links > 1u64) { child_path(folder.path, name) } else { [] }
+            found.nodes[node].size += count(mut found, facts, path, cfg)
+            if enter {
+                queue.push(Work.Read { folder: Folder { node, path: move path, depth: folder.depth + 1u64, root_dev: folder.root_dev } })
+            }
+        }
+    }
+}
+
+/// Keep a name of a large folder for later.
+priv fn put_off(mut rest: Vec<Names>, name: [u8]) {
+    if rest.len() == 0u64 || rest[rest.len() - 1u64].ends.len() == PIECE {
+        rest.push(Names { bytes: std.bytes.Bytes.with_capacity(PIECE * 24u64), ends: Vec.with_capacity<u64>(PIECE) })
+    }
+    let at = rest.len() - 1u64
+    rest[at].bytes.push_bytes(name)
+    let end = rest[at].bytes.len()
+    rest[at].bytes.push_byte(0u8)
+    rest[at].ends.push(end)
+}
+
+/// Queue the unmeasured rest of a large folder.
+priv fn share(mut found: Found, mut queue: Vec<Work>, folder: Folder, cfg: Config, move rest: Vec<Names>) {
+    for names in move rest {
+        let first: Option<u64> = .None
+        if has_nodes(folder, cfg) {
+            first = .Some(found.nodes.len())
+            let from = 0u64
+            for end in names.ends {
+                found.nodes.push(new_node(pdu.os_name.from_bytes(names.bytes.view_range(from, end)), folder.node))
+                from = end + 1u64
+            }
+        }
+        queue.push(Work.Measure { piece: Piece { folder: folder.clone(), names: move names, first } })
+    }
+}
+
+/// Measure one piece of a large folder.
+priv fn measure(mut found: Found, mut queue: Vec<Work>, piece: Piece, cfg: Config) needs { std.os.Libc } {
+    let folder = piece.folder
+    let opened: Result<std.os.DirFd, std.os.Errno> = try { std.os.DirFd.open_dir_bytes(folder.path.view_of())? }
+    let at = 0u64
+    let from = 0u64
+    for end in piece.names.ends {
+        let node = if piece.first is .Some(first) { first + at } else { folder.node }
+        let name = piece.names.bytes.view_range(from, end)
+        let got: Result<Facts, std.os.Errno> = try {
+            if opened is .Ok(dir) && folder.path.len() + name.len < LONG_PATH {
+                let st = std.sys.zero_stat()
+                dir.fstatat_in(piece.names.bytes, from, name.len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                facts_of(st)
+            } else {
+                facts_of(std.os.lstat_bytes(child_path(folder.path, name).view_of())?)
+            }
+        }
+        match got {
+            .Err(e) => found.errors.push(error_line("symlink_metadata", child_path(folder.path, name), e))
+            .Ok(facts) => {
+                let enter = enters(facts, folder.root_dev)
+                let path: Vec<u8> = if enter || (cfg.dedupe && facts.links > 1u64) { child_path(folder.path, name) } else { [] }
+                found.sizes.push((node, count(mut found, facts, path, cfg)))
+                if enter {
+                    queue.push(Work.Read { folder: Folder { node, path: move path, depth: folder.depth + 1u64, root_dev: folder.root_dev } })
+                }
+            }
+        }
+        at += 1u64
+        from = end + 1u64
+    }
+    if move opened is .Ok(dir) { std.os.DirFd.close_quiet(move dir) }
+}
+
+/// Do one work item. A folder brings the folders inside it along, until this worker has seen
+/// enough or another one could take some.
+priv fn run_task(work: Work, cfg: Config, crew: u64, todo: std.sync.Channel<Work>) -> Found needs { std.os.Libc, pdu.mac_list.BulkSys } {
+    let found = nothing()
+    let queue: Vec<Work> = []
+    match work {
+        .Measure { piece } => measure(mut found, mut queue, piece, cfg)
+        .Read { folder } => {
+            found.start = .Some(folder.node)
+            found.nodes.push(new_node(pdu.os_name.of(""), NO_PARENT))
+            let start = folder.clone()
+            start.node = 0u64
+            let buf = std.bytes.Bytes.with_capacity(LIST_CHUNK)
+            read_folder(mut found, mut queue, start, cfg, mut buf)
+            while found.items < SPREAD_ENTRIES || (found.items < TASK_ENTRIES && todo.len() >= crew) {
+                let next: Option<Work> = try { .Some(queue.pop()?) } catch { std.NotFound { .. } => .None }
+                match move next {
+                    .None => break
+                    .Some(item) => {
+                        if item is .Read { folder: inner } {
+                            read_folder(mut found, mut queue, inner, cfg, mut buf)
+                        } else {
+                            found.left.push(move item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for item in move queue { found.left.push(move item) }
+    found
+}
+
+/// Work until the queue closes.
+priv fn serve(todo: std.sync.Channel<Work>, done: std.sync.Channel<Found>, cfg: Config, crew: u64) needs { std.os.Libc, pdu.mac_list.BulkSys } {
+    loop {
+        let next: Option<Work> = try { .Some(todo.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        match move next {
+            .None => return
+            .Some(work) => {
+                let _ = done.send(run_task(work, cfg, crew, todo))
+            }
+        }
+    }
+}
+
+/// The node of the whole scan that a task calls `local`.
+priv fn global(local: u64, start: u64, base: u64) -> u64 { if local == 0u64 { start } else { base + local - 1u64 } }
+
+/// Give the work a `Read` task left behind its place in the whole scan.
+priv fn relocated(move work: Work, start: u64, base: u64) -> Work {
+    match move work {
+        .Read { folder } => {
+            folder.node = global(folder.node, start, base)
+            Work.Read { folder: move folder }
+        }
+        .Measure { piece } => {
+            piece.folder.node = global(piece.folder.node, start, base)
+            if piece.first is .Some(first) { piece.first = .Some(global(first, start, base)) }
+            Work.Measure { piece: move piece }
+        }
+    }
+}
+
+/// Queue what a worker left over; returns how many work items that were. The nodes these point to
+/// follow in `merge`, and no answer about them is looked at before that.
+priv fn hand_on(todo: std.sync.Channel<Work>, base: u64, mut found: Found) -> u64 {
+    let left = std.mem.replace(mut found.left, [])
+    let n = left.len()
+    for item in move left {
+        let _ = todo.send(if found.start is .Some(start) { relocated(move item, start, base) } else { item })
+    }
+    n
+}
+
+/// Add what a worker found to the scan.
+priv fn merge(mut nodes: Vec<Node>, move found: Found) {
+    for (node, size) in found.sizes { nodes[node].size += size }
+    if found.start is .Some(start) {
+        let base = nodes.len()
+        let local = 0u64
+        for n in move found.nodes {
+            if n.count > 0u64 { n.first = global(n.first, start, base) }
+            if local == 0u64 {
+                nodes[start].size += n.size
+                nodes[start].first = n.first
+                nodes[start].count = n.count
+            } else {
+                n.parent = global(n.parent, start, base)
+                nodes.push(move n)
+            }
+            local += 1u64
+        }
+    }
+}
+
+/// Give every folder the size of what is in it.
+priv fn add_up(mut nodes: Vec<Node>) {
+    // A child always comes after its parent, so going backwards finishes children first.
+    let at = nodes.len()
+    while at > 0u64 {
+        at -= 1u64
+        let parent = nodes[at].parent
+        if parent != NO_PARENT { nodes[parent].size += nodes[at].size }
+    }
+}
+
+/// The tree below a node, without the entries too small to show. Most entries are, so leaving
+/// them out here is much cheaper than culling a complete tree.
+priv fn tree_of(mut nodes: Vec<Node>, at: u64, cut: pdu.tree.Cut) -> pdu.tree.Tree {
+    let children: Vec<pdu.tree.Tree> = []
+    let first = nodes[at].first
+    for c in first..first + nodes[at].count {
+        if cut.keeps(nodes[c].size) { children.push(tree_of(mut nodes, c, cut)) }
+    }
+    let name = std.mem.replace(mut nodes[at].name, pdu.os_name.of(""))
+    pdu.tree.Tree { name: move name, size: nodes[at].size, children: move children }
+}
+
+/// Measure the arguments themselves. Node numbers follow the order of the arguments.
+priv fn start_roots(paths: Vec<pdu.os_name.Name>, cfg: Config, mut nodes: Vec<Node>) -> Found needs { std.os.Libc } {
+    let found = nothing()
+    for path in paths {
+        let node = nodes.len()
+        let raw = pdu.os_name.bytes(path)
+        nodes.push(new_node(path.clone(), NO_PARENT))
+        let got: Result<Facts, std.os.Errno> = try { facts_of(std.os.lstat_bytes(raw.view_of())?) }
+        match got {
+            .Err(e) => found.errors.push(error_line("symlink_metadata", raw, e))
+            .Ok(facts) => {
+                nodes[node].size = count(mut found, facts, raw, cfg)
+                if facts.folder {
+                    let root_dev: Option<u64> = if cfg.one_file_system { .Some(facts.dev) } else { .None }
+                    found.left.push(Work.Read { folder: Folder { node, path: move raw, depth: 0u64, root_dev } })
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Add the counters, errors and hardlinks of one answer to the totals.
+priv fn report(mut out: ScanOutput, mut found: Found, mut progress: pdu.progress.Progress) needs { std.sys.Stdio } {
+    out.items += found.items
+    out.total += found.total
+    out.linked += found.linked
+    out.shared += found.shared
+    pdu.progress.add_received(mut progress, found.items, found.total)
+    pdu.progress.add_hardlink(mut progress, found.linked, found.shared)
+    for e in move std.mem.replace(mut found.errors, []) {
+        pdu.progress.record_error(mut progress, e)
+        out.errors.push(move e)
+    }
+    for r in move std.mem.replace(mut found.records, []) { out.records.push(move r) }
+}
+
+/// Give the work to the workers, and put their answers together until none is left.
+priv fn work_through(
+    mut out: ScanOutput, mut nodes: Vec<Node>, move queue: Vec<Work>, cfg: Config, crew: u64, mut progress: pdu.progress.Progress,
+) needs { std.os.Libc, pdu.mac_list.BulkSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let todo: std.sync.Channel<Work> = std.sync.Channel.unbounded<Work>()
+    let done: std.sync.Channel<Found> = std.sync.Channel.unbounded<Found>()
+    scope {
+        let workers = fork { std.tasks.for_n_bounded(crew, crew, { _i => serve(todo, done, cfg, crew) }) }
+        let open = queue.len()
+        for work in move queue {
+            let _ = todo.send(move work)
+        }
+        while open > 0u64 {
+            if move done.recv_timeout(METER_WAIT) is .Ok(found) {
+                open = open - 1u64 + hand_on(todo, nodes.len(), mut found)
+                report(mut out, mut found, mut progress)
+                merge(mut nodes, move found)
+            }
+            pdu.progress.tick(mut progress)
+        }
+        todo.close()
+        let _ = std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+}
+
+/// Scan all root paths.
+pub fn scan_roots(paths: Vec<pdu.os_name.Name>, cfg: Config, workers: u64, mut progress: pdu.progress.Progress) -> ScanOutput needs { std.os.Libc, pdu.mac_list.BulkSys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let out = ScanOutput { tree: pdu.tree.file("", 0u64), records: [], errors: [], items: 0u64, total: 0u64, linked: 0u64, shared: 0u64 }
+    let nodes: Vec<Node> = []
+    let started = start_roots(paths, cfg, mut nodes)
+    report(mut out, mut started, mut progress)
+    let queue = std.mem.replace(mut started.left, [])
+    // More workers than this only wait for each other.
+    let crew = std.num.min(std.num.max(1u64, workers), 1024u64)
+    if queue.len() > 0u64 { work_through(mut out, mut nodes, move queue, cfg, crew, mut progress) }
+    add_up(mut nodes)
+    if paths.len() == 1u64 {
+        out.tree = tree_of(mut nodes, 0u64, pdu.tree.cut_for(nodes[0u64].size, cfg.min_ratio))
+    } else {
+        let all = 0u64
+        for root in 0u64..paths.len() { all += nodes[root].size }
+        let cut = pdu.tree.cut_for(all, cfg.min_ratio)
+        let trees: Vec<pdu.tree.Tree> = []
+        for root in 0u64..paths.len() {
+            if cut.keeps(nodes[root].size) { trees.push(tree_of(mut nodes, root, cut)) }
+        }
+        out.tree = pdu.tree.Tree { name: pdu.os_name.of(""), size: all, children: move trees }
+        pdu.tree.retain_depth(mut out.tree, cfg.max_depth)
+    }
+    out
+}

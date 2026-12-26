@@ -1,0 +1,205 @@
+namespace pdu.rust_sort
+
+// Rust's `slice::sort_unstable_by` (core 1.100, "ipnsort"), for elements the size of
+// pdu's tree nodes. Ties do not keep their input order, but the order is deterministic,
+// so entries of equal size come out exactly as pdu prints them.
+
+/// Sort key plus the element's place before sorting.
+@derive(Copy)
+pub struct Item {
+    pub size: u64
+    pub index: u64
+}
+
+priv const INSERTION_MAX: u64 = 20u64
+priv const SMALL_MAX: u64 = 32u64
+priv const RECURSIVE_MEDIAN_MIN: u64 = 64u64
+
+/// Descending by size.
+priv fn less(a: Item, b: Item) -> bool { a.size > b.size }
+
+/// Sift `v[tail]` left into the sorted run `v[begin..tail]`.
+priv fn insert_tail(mut v: Vec<Item>, begin: u64, tail: u64) {
+    let tmp = v[tail]
+    let gap = tail
+    while gap > begin && less(tmp, v[gap - 1u64]) {
+        v[gap] = v[gap - 1u64]
+        gap -= 1u64
+    }
+    v[gap] = tmp
+}
+
+priv fn swap(mut v: Vec<Item>, a: u64, b: u64) {
+    let tmp = v[a]
+    v[a] = v[b]
+    v[b] = tmp
+}
+
+/// Sort four elements of `v` from `at` into `out`.
+priv fn sort4(v: Vec<Item>, at: u64, mut out: Vec<Item>, to: u64) {
+    let c1 = less(v[at + 1u64], v[at])
+    let c2 = less(v[at + 3u64], v[at + 2u64])
+    let a = if c1 { v[at + 1u64] } else { v[at] }
+    let b = if c1 { v[at] } else { v[at + 1u64] }
+    let c = if c2 { v[at + 3u64] } else { v[at + 2u64] }
+    let d = if c2 { v[at + 2u64] } else { v[at + 3u64] }
+    let c3 = less(c, a)
+    let c4 = less(d, b)
+    let unknown_left = if c3 { a } else if c4 { c } else { b }
+    let unknown_right = if c4 { d } else if c3 { b } else { c }
+    let c5 = less(unknown_right, unknown_left)
+    out[to] = if c3 { c } else { a }
+    out[to + 1u64] = if c5 { unknown_right } else { unknown_left }
+    out[to + 2u64] = if c5 { unknown_left } else { unknown_right }
+    out[to + 3u64] = if c4 { b } else { d }
+}
+
+/// Up to 32 elements: sort both halves aside, then merge them back.
+priv fn small_sort(mut v: Vec<Item>, lo: u64, len: u64) {
+    if len < 2u64 { return }
+    let half = len / 2u64
+    let scratch: Vec<Item> = Vec.with_capacity<Item>(len)
+    for i in 0u64..len { scratch.push(v[lo + i]) }
+    let presorted = 1u64
+    if len >= 8u64 {
+        sort4(v, lo, mut scratch, 0u64)
+        sort4(v, lo + half, mut scratch, half)
+        presorted = 4u64
+    }
+    for i in presorted..half { insert_tail(mut scratch, 0u64, i) }
+    for i in half + presorted..len { insert_tail(mut scratch, half, i) }
+    // Both halves are totally preordered, so the two-ended merge equals a stable merge.
+    let left = 0u64
+    let right = half
+    for i in 0u64..len {
+        if left < half && (right == len || !less(scratch[right], scratch[left])) {
+            v[lo + i] = scratch[left]
+            left += 1u64
+        } else {
+            v[lo + i] = scratch[right]
+            right += 1u64
+        }
+    }
+}
+
+priv fn sift_down(mut v: Vec<Item>, lo: u64, len: u64, from: u64) {
+    let node = from
+    loop {
+        let child = 2u64 * node + 1u64
+        if child >= len { break }
+        if child + 1u64 < len && less(v[lo + child], v[lo + child + 1u64]) { child += 1u64 }
+        if !less(v[lo + node], v[lo + child]) { break }
+        swap(mut v, lo + node, lo + child)
+        node = child
+    }
+}
+
+/// Fallback when pivots keep splitting badly.
+priv fn heapsort(mut v: Vec<Item>, lo: u64, len: u64) {
+    let i = len + len / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        if i >= len {
+            sift_down(mut v, lo, len, i - len)
+        } else {
+            swap(mut v, lo, lo + i)
+            sift_down(mut v, lo, i, 0u64)
+        }
+    }
+}
+
+priv fn median3(v: Vec<Item>, a: u64, b: u64, c: u64) -> u64 {
+    let x = less(v[a], v[b])
+    let y = less(v[a], v[c])
+    if x != y { return a }
+    let z = less(v[b], v[c])
+    if z != x { c } else { b }
+}
+
+priv fn median3_rec(v: Vec<Item>, a: u64, b: u64, c: u64, n: u64) -> u64 {
+    if n * 8u64 < RECURSIVE_MEDIAN_MIN { return median3(v, a, b, c) }
+    let n8 = n / 8u64
+    let a2 = median3_rec(v, a, a + n8 * 4u64, a + n8 * 7u64, n8)
+    let b2 = median3_rec(v, b, b + n8 * 4u64, b + n8 * 7u64, n8)
+    let c2 = median3_rec(v, c, c + n8 * 4u64, c + n8 * 7u64, n8)
+    median3(v, a2, b2, c2)
+}
+
+priv fn choose_pivot(v: Vec<Item>, lo: u64, len: u64) -> u64 {
+    let eighth = len / 8u64
+    let b = lo + eighth * 4u64
+    let c = lo + eighth * 7u64
+    if len < RECURSIVE_MEDIAN_MIN { median3(v, lo, b, c) } else { median3_rec(v, lo, b, c, eighth) }
+}
+
+/// Branchless cyclic Lomuto partition. With `or_equal`, elements equal to the pivot go left.
+priv fn partition(mut v: Vec<Item>, lo: u64, len: u64, pivot_at: u64, or_equal: bool) -> u64 {
+    swap(mut v, lo, pivot_at)
+    let pivot = v[lo]
+    let base = lo + 1u64
+    let count = len - 1u64
+    let num_lt = 0u64
+    if count > 0u64 {
+        let gap_value = v[base]
+        let gap = base
+        for right in 1u64..count + 1u64 {
+            let item = if right == count { gap_value } else { v[base + right] }
+            let goes_left = if or_equal { !less(pivot, item) } else { less(item, pivot) }
+            let left = base + num_lt
+            v[gap] = v[left]
+            v[left] = item
+            gap = base + right
+            if goes_left { num_lt += 1u64 }
+        }
+    }
+    swap(mut v, lo, lo + num_lt)
+    num_lt
+}
+
+priv fn quicksort(mut v: Vec<Item>, start: u64, count: u64, ancestor_at_start: Option<Item>, depth_limit: u64) {
+    let lo = start
+    let len = count
+    let ancestor = ancestor_at_start
+    let limit = depth_limit
+    loop {
+        if len <= SMALL_MAX {
+            small_sort(mut v, lo, len)
+            return
+        }
+        if limit == 0u64 {
+            heapsort(mut v, lo, len)
+            return
+        }
+        limit -= 1u64
+        let pivot_at = choose_pivot(v, lo, len)
+        let equal_run = if ancestor is .Some(p) { !less(p, v[pivot_at]) } else { false }
+        let num_lt = partition(mut v, lo, len, pivot_at, equal_run)
+        if equal_run {
+            ancestor = .None
+        } else {
+            quicksort(mut v, lo, num_lt, ancestor, limit)
+            ancestor = .Some(v[lo + num_lt])
+        }
+        lo += num_lt + 1u64
+        len -= num_lt + 1u64
+    }
+}
+
+/// Sort by size, largest first, with Rust's order for ties.
+pub fn sort(mut v: Vec<Item>) {
+    let len = v.len()
+    if len < 2u64 { return }
+    if len <= INSERTION_MAX {
+        for i in 1u64..len { insert_tail(mut v, 0u64, i) }
+        return
+    }
+    let falling = less(v[1u64], v[0u64])
+    let run = 2u64
+    while run < len && less(v[run], v[run - 1u64]) == falling { run += 1u64 }
+    if run == len {
+        if falling { v.reverse() }
+        return
+    }
+    let log2 = 63u64 - std.u64.leading_zeros(len | 1u64)
+    quicksort(mut v, 0u64, len, .None, 2u64 * log2)
+}

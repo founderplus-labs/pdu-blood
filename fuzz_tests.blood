@@ -1,0 +1,138 @@
+namespace pdu.fuzz_tests
+
+// Properties that must hold for every seed. They need no official binary:
+// `blood test --seeds 1000 -k fuzz_tests` sweeps them; `pdu.fuzz` compares with pdu itself.
+
+priv fn parsed(move input: Vec<u8>) -> Option<pdu.json.ParsedData> {
+    match pdu.json.parse_bytes(move input) {
+        .Ok { data } => .Some(move data)
+        .Err { .. } => .None
+    }
+}
+
+priv fn encoded(t: pdu.tree.Tree) -> str {
+    pdu.json.encode(t, false, [], pdu.json.SharedFlags { details: false, summary: false }) ?? "unencodable"
+}
+
+/// Same shape as `t`, with names that take one column per byte.
+priv fn plain_names(mut t: pdu.tree.Tree) {
+    t.name = pdu.os_name.of("n${t.size % 100000u64}")
+    for child in mut t.children { plain_names(mut child) }
+}
+
+priv fn sorted_everywhere(t: pdu.tree.Tree) -> bool {
+    for i in 1u64..std.num.max(1u64, t.children.len()) {
+        if t.children[i - 1u64].size < t.children[i].size { return false }
+    }
+    for child in t.children {
+        if !sorted_everywhere(child) { return false }
+    }
+    true
+}
+
+priv fn count(t: pdu.tree.Tree) -> u64 {
+    let n = 1u64
+    for child in t.children { n += count(child) }
+    n
+}
+
+test "a written tree reads back the same" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let before = encoded(pdu.fuzz_gen.tree(mut t, 4u64))
+    let .Some(data) = parsed(std.bytes.of_str(before)) else {
+        assert false
+        return
+    }
+    assert encoded(data.tree) == before
+}
+
+test "damaged json is read or refused with a place, never a crash" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let text = pdu.fuzz_gen.document(mut t)
+    match pdu.json.parse_bytes(pdu.fuzz_gen.damaged(mut t, text)) {
+        .Ok { data } => assert count(data.tree) > 0u64
+        .Err { failure } => {
+            assert failure.code == 3u8 || failure.code == 5u8
+            if failure.code == 3u8 { assert failure.message.contains(" at line ") }
+        }
+    }
+}
+
+test "sorting keeps every entry and puts the largest first" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let items: Vec<pdu.rust_sort.Item> = []
+    let n = t.uint_span(0u64, 400u64)
+    let spread = t.uint_span(0u64, 50u64)
+    let total = 0u64
+    for i in 0u64..n {
+        let size = t.uint_span(0u64, spread)
+        total += size
+        items.push(pdu.rust_sort.Item { size, index: i })
+    }
+    pdu.rust_sort.sort(mut items)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..n {
+        assert !seen[items[i].index]
+        seen[items[i].index] = true
+        total -= items[i].size
+        if i > 0u64 { assert items[i - 1u64].size >= items[i].size }
+    }
+    assert total == 0u64
+}
+
+test "sorting a tree orders every level and loses nothing" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let tree = pdu.fuzz_gen.tree(mut t, 4u64)
+    let before = count(tree)
+    pdu.tree.sort_desc(mut tree)
+    assert sorted_everywhere(tree)
+    assert count(tree) == before
+}
+
+test "every chart line has the requested width" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let tree = pdu.fuzz_gen.tree(mut t, 3u64)
+    plain_names(mut tree)
+    let width = t.uint_span(80u64, 200u64)
+    let direction = if t.bool() { pdu.visualizer.Direction.TopDown } else { pdu.visualizer.Direction.BottomUp }
+    let alignment = if t.bool() { pdu.visualizer.BarAlignment.Left } else { pdu.visualizer.BarAlignment.Right }
+    let lines = pdu.visualizer.rows(tree, .Metric, false, direction, alignment, .Total { width })
+    assert lines.len() >= 1u64 && lines.len() <= count(tree)
+    for line in lines { assert pdu.rust_text.width(line) == width }
+}
+
+test "any command line ends in options, help or a complete error" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let sound = match pdu.args.parse(pdu.os_name.all(pdu.fuzz_gen.arguments(mut t))) {
+        .Error { message } => message.starts_with("error: ") && message.ends_with("\n\nFor more information, try '--help'.")
+        .Run { options } => {
+            let widths = options.column_width.len()
+            options.max_depth > 0u64 && options.min_ratio >= 0.0f32 && options.min_ratio < 1.0f32 && (widths == 0u64 || widths == 2u64)
+        }
+        .HelpShort | .HelpLong | .Version => true
+    }
+    assert sound
+}
+
+test "quoted names hold no raw control characters" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let quoted = pdu.rust_text.debug(t.utf8(30u64))
+    assert quoted.starts_with("\"") && quoted.ends_with("\"") && quoted.len() >= 2u64
+    for c in pdu.rust_text.scalars(quoted) { assert c >= 0x20u32 && c != 0x7Fu32 }
+}
+
+test "ascii text is one column per character" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let text = ""
+    for _i in 0u64..t.uint_span(0u64, 60u64) { text.push(std.text.from_scalar(t.uint_span(0x20u64, 0x7Eu64).to_u32())) }
+    assert pdu.rust_text.width(text) == text.len()
+}
+
+test "rounded division is within half a step" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let a = t.uint_span(0u64, 1u64 << 40u64)
+    let b = t.uint_span(1u64, 1u64 << 20u64)
+    let q = pdu.bytes_format.rounded_div(a, b)
+    assert q * b * 2u64 <= a * 2u64 + b
+    assert q * b * 2u64 + b > a * 2u64
+}

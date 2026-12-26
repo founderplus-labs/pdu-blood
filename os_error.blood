@@ -1,0 +1,21 @@
+namespace pdu.os_error
+
+/// Format an errno the way Rust's std::io::Error displays it: "Message (os error N)".
+pub fn text(e: std.os.Errno) -> str {
+    let shown = "${e}"
+    let code: u64 = 0u64
+    let at = (shown.find("code: ")) ?? shown.len()
+    if at < shown.len() {
+        let start = at + 6u64
+        let end = start
+        while end < shown.len() {
+            let b = shown.byte(end)
+            if b >= 48u8 && b <= 57u8 { end += 1u64 } else { break }
+        }
+        if end > start {
+            code = (std.num.parse_u64(shown[start..end])) ?? 0u64
+        }
+    }
+    let msg = std.os.Errno.message(e)
+    "${msg} (os error ${code})"
+}

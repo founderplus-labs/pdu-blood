@@ -1,0 +1,212 @@
+namespace pdu.args
+
+@derive(Copy, Eq)
+pub enum Quantity {
+    ApparentSize
+    BlockSize
+    BlockCount
+}
+
+@derive(Copy, Eq)
+pub enum Threads {
+    Auto
+    Max
+    Fixed { n: u64 }
+}
+
+/// Parsed CLI arguments.
+pub struct Options {
+    pub files: Vec<pdu.os_name.Name>
+    pub json_input: bool
+    pub json_output: bool
+    pub bytes_format: pdu.bytes_format.Format
+    pub deduplicate_hardlinks: bool
+    pub one_file_system: bool
+    pub top_down: bool
+    pub align_right: bool
+    pub quantity: Quantity
+    pub max_depth: u64
+    pub total_width: Option<u64>
+    /// Empty, or the tree and bar widths.
+    pub column_width: Vec<u64>
+    pub min_ratio: f32
+    pub no_sort: bool
+    pub silent_errors: bool
+    pub progress: bool
+    pub threads: Threads
+    pub omit_shared_details: bool
+    pub omit_shared_summary: bool
+}
+
+/// Result of parsing the command line.
+pub enum Outcome {
+    Run { options: Options }
+    HelpShort
+    HelpLong
+    Version
+    Error { message: str }
+}
+
+priv fn defaults() -> Options {
+    Options {
+        files: [],
+        json_input: false,
+        json_output: false,
+        bytes_format: .Metric,
+        deduplicate_hardlinks: false,
+        one_file_system: false,
+        top_down: false,
+        align_right: false,
+        quantity: .BlockSize,
+        max_depth: 10u64,
+        total_width: .None,
+        column_width: [],
+        min_ratio: 0.01f32,
+        no_sort: false,
+        silent_errors: false,
+        progress: false,
+        threads: .Auto,
+        omit_shared_details: false,
+        omit_shared_summary: false,
+    }
+}
+
+priv fn parse_bytes_format(s: str) -> Option<pdu.bytes_format.Format> {
+    match s {
+        "plain" | "1" => .Some(.Plain)
+        "metric" | "1000" => .Some(.Metric)
+        "binary" | "1024" => .Some(.Binary)
+        _ => .None
+    }
+}
+
+priv fn parse_quantity(s: str) -> Option<Quantity> {
+    match s {
+        "apparent-size" | "len" => .Some(.ApparentSize)
+        "block-size" | "blksize" => .Some(.BlockSize)
+        "block-count" | "blocks" => .Some(.BlockCount)
+        _ => .None
+    }
+}
+
+/// Parsing a Rust unsigned integer: same wording as ParseIntError.
+priv fn parse_uint(s: str) -> (Option<u64>, str) {
+    if s.len() == 0u64 {
+        return (.None, "cannot parse integer from empty string")
+    }
+    let reason = ""
+    let val: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => {
+            reason = "invalid digit found in string"
+            .None
+        }
+        std.Overflow { .. } => {
+            reason = "number too large to fit in target type"
+            .None
+        }
+    }
+    (val, reason)
+}
+
+priv fn parse_depth(s: str) -> Result<u64, str> {
+    let text = pdu.rust_text.trim(s)
+    if text == "inf" {
+        return .Ok(std.u64.MAX)
+    }
+    let (val, reason) = parse_uint(text)
+    match val {
+        .Some(n) => if n == 0u64 { .Err("number would be zero for non-zero type") } else { .Ok(n) },
+        .None => .Err(reason.clone())
+    }
+}
+
+priv fn parse_threads(s: str) -> Result<Threads, str> {
+    let text = pdu.rust_text.trim(s)
+    if text == "auto" { return .Ok(.Auto) }
+    if text == "max" { return .Ok(.Max) }
+    let (val, reason) = parse_uint(text)
+    match val {
+        .Some(n) => if n == 0u64 { .Err("number would be zero for non-zero type") } else { .Ok(.Fixed { n }) },
+        .None => .Err(reason.clone())
+    }
+}
+
+priv fn parse_fraction(s: str) -> Result<f32, str> {
+    if s.len() == 0u64 { return .Err("cannot parse float from empty string") }
+    let parsed: Option<f32> = try { .Some(std.num.parse_f32(s)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .None => .Err("invalid float literal"),
+        .Some(v) => {
+            if std.f32.is_nan(v) { return .Err("not a number") }
+            if v >= 1.0f32 { return .Err("greater than or equal to 1") }
+            if v < 0.0f32 { return .Err("less than 0") }
+            .Ok(v)
+        }
+    }
+}
+
+/// Store one value of an option, or say why it is not acceptable.
+/// Unknown names of an enumerated option have no reason: clap lists the choices instead.
+pub fn accept(mut out: Options, id: u64, value: str) -> Result<(), str> {
+    if id == pdu.clap.BYTES_FORMAT {
+        let .Some(f) = parse_bytes_format(value) else { return .Err("") }
+        out.bytes_format = f
+    } else if id == pdu.clap.QUANTITY {
+        let .Some(q) = parse_quantity(value) else { return .Err("") }
+        out.quantity = q
+    } else if id == pdu.clap.MAX_DEPTH {
+        match parse_depth(value) {
+            .Ok(d) => out.max_depth = d
+            .Err(reason) => return .Err("Value is neither \"inf\" nor a positive integer: ${reason}")
+        }
+    } else if id == pdu.clap.MIN_RATIO {
+        match parse_fraction(value) {
+            .Ok(f) => out.min_ratio = f
+            .Err(reason) => return .Err(reason)
+        }
+    } else if id == pdu.clap.THREADS {
+        match parse_threads(value) {
+            .Ok(t) => out.threads = t
+            .Err(reason) => return .Err("Value is neither \"auto\", \"max\", nor a number: ${reason}")
+        }
+    } else {
+        let (parsed, reason) = parse_uint(value)
+        let .Some(n) = parsed else { return .Err(reason) }
+        if id == pdu.clap.TOTAL_WIDTH { out.total_width = .Some(n) } else { out.column_width.push(n) }
+    }
+    .Ok(())
+}
+
+/// Turn a flag on.
+pub fn raise(mut out: Options, id: u64) {
+    if id == pdu.clap.JSON_INPUT { out.json_input = true }
+    if id == pdu.clap.JSON_OUTPUT { out.json_output = true }
+    if id == pdu.clap.DEDUPLICATE { out.deduplicate_hardlinks = true }
+    if id == pdu.clap.ONE_FILE_SYSTEM { out.one_file_system = true }
+    if id == pdu.clap.TOP_DOWN { out.top_down = true }
+    if id == pdu.clap.ALIGN_RIGHT { out.align_right = true }
+    if id == pdu.clap.NO_SORT { out.no_sort = true }
+    if id == pdu.clap.SILENT_ERRORS { out.silent_errors = true }
+    if id == pdu.clap.PROGRESS { out.progress = true }
+    if id == pdu.clap.OMIT_DETAILS { out.omit_shared_details = true }
+    if id == pdu.clap.OMIT_SUMMARY { out.omit_shared_summary = true }
+}
+
+/// Parse the command line (argv without the program name).
+pub fn parse(args: Vec<pdu.os_name.Name>) -> Outcome {
+    let options = defaults()
+    let read: Result<(), pdu.clap.Stop> = try { pdu.clap.parse(args, mut options)? }
+    if read is .Err(stop) {
+        return match stop {
+            .HelpShort => Outcome.HelpShort
+            .HelpLong => Outcome.HelpLong
+            .Version => Outcome.Version
+            .Failed { message } => Outcome.Error { message: message.clone() }
+        }
+    }
+    // pdu itself panics when --column-width is repeated; say what is wrong instead.
+    if options.column_width.len() > 2u64 {
+        return .Error { message: "error: the argument '--column-width <TREE_WIDTH> <BAR_WIDTH>' cannot be used multiple times\n\nUsage: pdu [OPTIONS] [FILES]...\n\nFor more information, try '--help'." }
+    }
+    .Run { options }
+}

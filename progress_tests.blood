@@ -1,0 +1,60 @@
+namespace pdu.progress_tests
+
+test "progress text format" {
+    assert pdu.progress.text(7u64, 6424u64, 0u64, 0u64, 0u64) == "(scanned 7, total 6424)"
+    assert pdu.progress.text(7u64, 6424u64, 2u64, 2500u64, 1u64) == "(scanned 7, total 6424, linked 2, shared 2500, erred 1)"
+}
+
+test "progress meter draws, clears on error, and finishes clean" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let p = pdu.progress.new(pdu.progress.Mode { enabled: true, silent_errors: false })
+        pdu.progress.add_received(mut p, 1u64, 100u64)
+        pdu.progress.add_received(mut p, 1u64, 250u64)
+        pdu.progress.add_hardlink(mut p, 2u64, 250u64)
+        p.last_print_ns = 0u64
+        pdu.progress.tick(mut p)
+        assert p.line_width == pdu.rust_text.width("(scanned 2, total 350, linked 2, shared 250)")
+        pdu.progress.record_error(mut p, "[error] boom")
+        assert p.errors == 1u64
+        assert p.line_width == 0u64
+        p.last_print_ns = 0u64
+        pdu.progress.tick(mut p)
+        pdu.progress.finish(mut p)
+        assert p.line_width == 0u64
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("(scanned 2, total 350, linked 2, shared 250)")
+        assert out.contains("[error] boom")
+        assert out.contains("(scanned 2, total 350, linked 2, shared 250, erred 1)")
+    }
+}
+
+test "progress silent errors still counts" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let p = pdu.progress.new(pdu.progress.Mode { enabled: true, silent_errors: true })
+        pdu.progress.record_error(mut p, "[error] hidden")
+        assert p.errors == 1u64
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert !out.contains("hidden")
+    }
+}
+
+test "workers fixed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args: Vec<str> = ["--threads", "3"]
+        match pdu.args.parse(pdu.os_name.all(args)) {
+            .Run { options } => {
+                let w = pdu.workers_for(options)
+                assert w == 3u64
+            }
+            _ => assert false
+        }
+        let maxargs: Vec<str> = ["--threads", "max"]
+        match pdu.args.parse(pdu.os_name.all(maxargs)) {
+            .Run { options } => {
+                let w = pdu.workers_for(options)
+                assert w >= 1u64
+            }
+            _ => assert false
+        }
+    }
+}

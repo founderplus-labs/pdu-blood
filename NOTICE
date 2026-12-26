@@ -1,0 +1,11 @@
+pdu-blood
+Copyright 2026 Founderplus Labs
+
+This repository is a rewrite of parallel-disk-usage (pdu) 0.24.1
+https://github.com/KSXGitHub/parallel-disk-usage
+Copyright 2021 Hoàng Văn Khải
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Founderplus Labs changed the source into the Blood programming language and
+added tests. The chart layout, help texts, shell completions and manual page
+follow the original work.

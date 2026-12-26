@@ -1,0 +1,159 @@
+namespace pdu.args_tests
+
+priv fn opts(args: Vec<str>) -> pdu.args.Options {
+    match pdu.args.parse(pdu.os_name.all(args)) {
+        .Run { options } => options,
+        _ => pdu.args.Options {
+            files: [], json_input: false, json_output: false, bytes_format: .Plain,
+            deduplicate_hardlinks: false, one_file_system: false, top_down: false,
+            align_right: false, quantity: .ApparentSize, max_depth: 0u64,
+            total_width: .None, column_width: [], min_ratio: 0.0f32, no_sort: false,
+            silent_errors: false, progress: false, threads: .Auto,
+            omit_shared_details: false, omit_shared_summary: false,
+        }
+    }
+}
+
+test "defaults" {
+    let args: Vec<str> = []
+    let o = opts(args)
+    assert o.files.len() == 0u64
+    assert o.bytes_format == pdu.bytes_format.Format.Metric
+    assert o.quantity == pdu.args.Quantity.BlockSize
+    assert o.max_depth == 10u64
+    assert o.min_ratio == 0.01f32
+    assert o.threads == pdu.args.Threads.Auto
+    assert !o.json_output && !o.json_input && !o.no_sort
+}
+
+test "values and positionals" {
+    let args: Vec<str> = ["--quantity=apparent-size", "--min-ratio", "0", "-b", "binary", "-d", "inf", "-w", "80", "--top-down", "--align-right", "--no-sort", "dir1", "dir2"]
+    let o = opts(args)
+    assert o.quantity == pdu.args.Quantity.ApparentSize
+    assert o.min_ratio == 0.0f32
+    assert o.bytes_format == pdu.bytes_format.Format.Binary
+    assert o.max_depth == std.u64.MAX
+    assert o.total_width == .Some(80u64)
+    assert o.top_down && o.align_right && o.no_sort
+    assert o.files.len() == 2u64
+    assert pdu.os_name.shown(o.files[0]) == "dir1" && pdu.os_name.shown(o.files[1]) == "dir2"
+}
+
+test "aliases and shorts" {
+    let args: Vec<str> = ["--detect-links", "--depth=5", "--no-errors", "-x", "--width", "70", "--threads", "max"]
+    let o = opts(args)
+    assert o.deduplicate_hardlinks && o.silent_errors && o.one_file_system
+    assert o.max_depth == 5u64
+    assert o.total_width == .Some(70u64)
+    assert o.threads == pdu.args.Threads.Max
+    let args2: Vec<str> = ["--column-width", "24", "49"]
+    let o2 = opts(args2)
+    assert o2.column_width == [24u64, 49u64]
+}
+
+test "short clusters" {
+    let args: Vec<str> = ["-Hsp", "-m0.5", "-qapparent-size", "--json-output"]
+    let o = opts(args)
+    assert o.deduplicate_hardlinks && o.silent_errors && o.progress
+    assert o.min_ratio == 0.5f32
+    assert o.quantity == pdu.args.Quantity.ApparentSize
+    assert o.json_output
+}
+
+test "json flags" {
+    let args: Vec<str> = ["--json-output", "--deduplicate-hardlinks", "--omit-json-shared-details"]
+    let o = opts(args)
+    assert o.json_output && o.deduplicate_hardlinks && o.omit_shared_details && !o.omit_shared_summary
+}
+
+test "help and version" {
+    let a: Vec<str> = ["-h"]
+    let h: bool = match pdu.args.parse(pdu.os_name.all(a)) { .HelpShort => true, _ => false }
+    assert h
+    let b: Vec<str> = ["--help"]
+    let l: bool = match pdu.args.parse(pdu.os_name.all(b)) { .HelpLong => true, _ => false }
+    assert l
+    let c: Vec<str> = ["-V"]
+    let v: bool = match pdu.args.parse(pdu.os_name.all(c)) { .Version => true, _ => false }
+    assert v
+}
+
+test "errors" {
+    let a: Vec<str> = ["--nope"]
+    match pdu.args.parse(pdu.os_name.all(a)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let b: Vec<str> = ["--max-depth=0"]
+    match pdu.args.parse(pdu.os_name.all(b)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let c: Vec<str> = ["--min-ratio=1.5"]
+    match pdu.args.parse(pdu.os_name.all(c)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let d: Vec<str> = ["--json-input", "--quantity=apparent-size"]
+    match pdu.args.parse(pdu.os_name.all(d)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let e: Vec<str> = ["--omit-json-shared-summary", "--json-output"]
+    match pdu.args.parse(pdu.os_name.all(e)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let f: Vec<str> = ["--total-width", "80", "--column-width", "10", "20"]
+    match pdu.args.parse(pdu.os_name.all(f)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+    let g: Vec<str> = ["--bytes-format=weird"]
+    match pdu.args.parse(pdu.os_name.all(g)) { .Error { message } => assert message.len() > 0u64, _ => assert false }
+}
+
+test "block aliases" {
+    let args: Vec<str> = ["--quantity=blocks", "--bytes-format=1024"]
+    let o = opts(args)
+    assert o.quantity == pdu.args.Quantity.BlockCount
+    assert o.bytes_format == pdu.bytes_format.Format.Binary
+    let args2: Vec<str> = ["--quantity=blksize", "--bytes-format=1"]
+    let o2 = opts(args2)
+    assert o2.quantity == pdu.args.Quantity.BlockSize
+    assert o2.bytes_format == pdu.bytes_format.Format.Plain
+}
+
+priv fn error_of(args: Vec<str>) -> str {
+    match pdu.args.parse(pdu.os_name.all(args)) {
+        .Error { message } => message,
+        _ => "NO-ERROR",
+    }
+}
+
+test "clap-compatible error texts" {
+    let a: Vec<str> = ["--nope"]
+    assert error_of(a) == "error: unexpected argument '--nope' found\n\n  tip: to pass '--nope' as a value, use '-- --nope'\n\nUsage: pdu [OPTIONS] [FILES]...\n\nFor more information, try '--help'."
+    let b: Vec<str> = ["--bytes-format=weird"]
+    assert error_of(b) == "error: invalid value 'weird' for '--bytes-format <BYTES_FORMAT>'\n  [possible values: plain, metric, binary]\n\nFor more information, try '--help'."
+    let c: Vec<str> = ["--min-ratio=1.5"]
+    assert error_of(c) == "error: invalid value '1.5' for '--min-ratio <MIN_RATIO>': greater than or equal to 1\n\nFor more information, try '--help'."
+    let d: Vec<str> = ["--max-depth=0"]
+    assert error_of(d) == "error: invalid value '0' for '--max-depth <MAX_DEPTH>': Value is neither \"inf\" nor a positive integer: number would be zero for non-zero type\n\nFor more information, try '--help'."
+    let e: Vec<str> = ["--threads=abc"]
+    assert error_of(e) == "error: invalid value 'abc' for '--threads <THREADS>': Value is neither \"auto\", \"max\", nor a number: invalid digit found in string\n\nFor more information, try '--help'."
+    let f: Vec<str> = ["-b"]
+    assert error_of(f) == "error: a value is required for '--bytes-format <BYTES_FORMAT>' but none was supplied\n  [possible values: plain, metric, binary]\n\nFor more information, try '--help'."
+    let g: Vec<str> = ["--quantity=apparent-size", "--quantity=apparent-size"]
+    assert error_of(g) == "error: the argument '--quantity <QUANTITY>' cannot be used multiple times\n\nUsage: pdu [OPTIONS] [FILES]...\n\nFor more information, try '--help'."
+    let h: Vec<str> = ["--json-input", "--quantity=apparent-size"]
+    assert error_of(h) == "error: the argument '--json-input' cannot be used with '--quantity <QUANTITY>'\n\nUsage: pdu --json-input [FILES]...\n\nFor more information, try '--help'."
+    let i: Vec<str> = ["--omit-json-shared-summary"]
+    assert error_of(i) == "error: the following required arguments were not provided:\n  --json-output\n  --deduplicate-hardlinks\n\nUsage: pdu --json-output --deduplicate-hardlinks --omit-json-shared-summary [FILES]...\n\nFor more information, try '--help'."
+    let j: Vec<str> = ["--json-input=yes"]
+    assert error_of(j) == "error: unexpected value 'yes' for '--json-input' found; no more were expected\n\nUsage: pdu --json-input [FILES]...\n\nFor more information, try '--help'."
+    let k: Vec<str> = ["--help=x"]
+    assert error_of(k) == "error: unexpected value 'x' for '--help' found; no more were expected\n\nUsage: pdu --help [FILES]...\n\nFor more information, try '--help'."
+    let l: Vec<str> = ["--column-width", "24"]
+    assert error_of(l) == "error: 2 values required for '--column-width <TREE_WIDTH> <BAR_WIDTH>' but 1 was provided\n\nUsage: pdu [OPTIONS] [FILES]...\n\nFor more information, try '--help'."
+}
+
+test "errors follow clap's order and usage" {
+    let hint = "\n\nFor more information, try '--help'."
+    // A pending value is judged before the next option is looked at.
+    assert error_of(["--max-depth", "0", "--help"]).starts_with("error: invalid value '0' for '--max-depth <MAX_DEPTH>'")
+    // An unknown option outranks it, and the usage still names the option given before.
+    assert error_of(["--max-depth", "0", "--bogus"]) == "error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: pdu --max-depth <MAX_DEPTH> [FILES]...${hint}"
+    assert error_of(["--top-down", "--max-dept"]) == "error: unexpected argument '--max-dept' found\n\n  tip: a similar argument exists: '--max-depth'\n\nUsage: pdu --top-down --max-depth <MAX_DEPTH> [FILES]...${hint}"
+    assert error_of(["--bytes-format=Metric"]).contains("\n\n  tip: a similar value exists: 'metric'")
+    assert error_of(["a", ""]) == "error: a value is required for '[FILES]...' but none was supplied${hint}"
+    assert error_of(["--json-input", "--quantity", "len", "-H", "-x"]) == "error: the argument '--json-input' cannot be used with:\n  --quantity <QUANTITY>\n  --deduplicate-hardlinks\n  --one-file-system\n\nUsage: pdu --json-input [FILES]...${hint}"
+    assert error_of(["-w", "5", "--column-width", "1", "2", "a"]).ends_with("\n\nUsage: pdu --total-width <TOTAL_WIDTH> <FILES>...${hint}")
+}
+
+test "numbers are trimmed like rust does" {
+    assert opts(["--max-depth", "\u{a0}2"]).max_depth == 2u64
+    assert opts(["--threads=\t7\n"]).threads == pdu.args.Threads.Fixed { n: 7u64 }
+}

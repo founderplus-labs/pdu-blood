@@ -1,0 +1,582 @@
+namespace pdu.serde
+
+// Streaming JSON reader with the exact behaviour of serde_json 1.0.154 `from_reader`:
+// same grammar, same recursion limit, same messages and same error positions.
+
+/// A read failure. `line == 0` means no position has been attached yet.
+@derive(Eq, Show)
+pub struct Bad {
+    pub message: str
+    pub line: u64
+    pub column: u64
+}
+
+/// A JSON value kept in document order, repeated keys included.
+pub enum Content {
+    Null
+    Bool { v: bool }
+    U64 { v: u64 }
+    I64 { v: i64 }
+    F64 { v: f64 }
+    Str { v: str }
+    Seq { items: Vec<Content> }
+    Map { entries: Vec<Entry> }
+}
+
+pub struct Entry {
+    pub key: str
+    pub value: Content
+}
+
+/// Reader state. `pulled` counts bytes taken from the input, including a peeked one.
+pub struct Reader {
+    priv src: Vec<u8>
+    priv pulled: u64
+    priv peeked: bool
+    priv depth_left: u64
+}
+
+priv const RECURSION_LIMIT: u64 = 128u64
+priv const EOF_VALUE: str = "EOF while parsing a value"
+priv const EOF_OBJECT: str = "EOF while parsing an object"
+priv const EOF_LIST: str = "EOF while parsing a list"
+priv const EOF_STRING: str = "EOF while parsing a string"
+priv const TRAILING_COMMA: str = "trailing comma"
+priv const TRAILING_CHARACTERS: str = "trailing characters"
+priv const INVALID_NUMBER: str = "invalid number"
+priv const OUT_OF_RANGE: str = "number out of range"
+
+pub fn Reader.new(move src: Vec<u8>) -> Reader {
+    Reader { src: move src, pulled: 0u64, peeked: false, depth_left: RECURSION_LIMIT }
+}
+
+/// A failure at the last byte taken from the input.
+priv fn Reader.bad(r: Reader, message: str) -> Bad {
+    let line = 1u64
+    let line_start = 0u64
+    for i in 0u64..r.pulled {
+        if r.src[i] == 10u8 {
+            line += 1u64
+            line_start = i + 1u64
+        }
+    }
+    Bad { message: message.clone(), line, column: r.pulled - line_start }
+}
+
+/// Attach the current position to a failure that has none.
+pub fn Reader.locate(r: Reader, move e: Bad) -> Bad {
+    if e.line == 0u64 { r.bad(e.message) } else { e }
+}
+
+priv fn Reader.peek(mut r: Reader) -> Option<u8> {
+    if !r.peeked {
+        if r.pulled >= r.src.len() { return .None }
+        r.pulled += 1u64
+        r.peeked = true
+    }
+    .Some(r.src[r.pulled - 1u64])
+}
+
+priv fn Reader.next(mut r: Reader) -> Option<u8> {
+    let b = r.peek()
+    r.peeked = false
+    b
+}
+
+priv fn Reader.eat(mut r: Reader) { r.peeked = false }
+
+priv fn Reader.skip_space(mut r: Reader) -> Option<u8> {
+    loop {
+        let .Some(b) = r.peek() else { return .None }
+        if b != 32u8 && b != 10u8 && b != 9u8 && b != 13u8 { return .Some(b) }
+        r.eat()
+    }
+}
+
+priv fn is_digit(b: Option<u8>) -> bool {
+    if b is .Some(d) { d >= 48u8 && d <= 57u8 } else { false }
+}
+
+priv fn is_exponent(b: Option<u8>) -> bool {
+    if b is .Some(e) { e == 101u8 || e == 69u8 } else { false }
+}
+
+priv fn Reader.ident(mut r: Reader, rest: str) fails { Bad } {
+    for i in 0u64..rest.len() {
+        let .Some(b) = r.next() else { fail r.bad(EOF_VALUE) }
+        if b != rest.byte(i) { fail r.bad("expected ident") }
+    }
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn Reader.hex4(mut r: Reader) -> u32 fails { Bad } {
+    let digits: Vec<u8> = []
+    for _i in 0u64..4u64 {
+        let .Some(b) = r.next() else { fail r.bad(EOF_STRING) }
+        digits.push(b)
+    }
+    let n = 0u32
+    for d in digits {
+        let .Some(v) = hex_value(d) else { fail r.bad("invalid escape") }
+        n = n * 16u32 + v
+    }
+    n
+}
+
+priv fn push_scalar(mut out: Vec<u8>, n: u32) {
+    if n < 0x80u32 {
+        out.push(n.to_u8())
+    } else if n < 0x800u32 {
+        out.push((0xC0u32 | (n >> 6u32)).to_u8())
+        out.push((0x80u32 | (n & 0x3Fu32)).to_u8())
+    } else if n < 0x10000u32 {
+        out.push((0xE0u32 | (n >> 12u32)).to_u8())
+        out.push((0x80u32 | ((n >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (n & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (n >> 18u32)).to_u8())
+        out.push((0x80u32 | ((n >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((n >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (n & 0x3Fu32)).to_u8())
+    }
+}
+
+/// The byte that must follow a leading surrogate, consumed either way.
+priv fn Reader.surrogate_byte(mut r: Reader, want: u8) fails { Bad } {
+    let .Some(b) = r.next() else { fail r.bad(EOF_STRING) }
+    if b != want { fail r.bad("unexpected end of hex escape") }
+}
+
+priv fn Reader.unicode_escape(mut r: Reader, mut out: Vec<u8>) fails { Bad } {
+    let first = r.hex4()?
+    if first >= 0xDC00u32 && first <= 0xDFFFu32 { fail r.bad("lone leading surrogate in hex escape") }
+    if first < 0xD800u32 || first > 0xDBFFu32 {
+        push_scalar(mut out, first)
+        return
+    }
+    r.surrogate_byte(92u8)?
+    r.surrogate_byte(117u8)?
+    let second = r.hex4()?
+    if second < 0xDC00u32 || second > 0xDFFFu32 { fail r.bad("lone leading surrogate in hex escape") }
+    push_scalar(mut out, (((first - 0xD800u32) << 10u32) | (second - 0xDC00u32)) + 0x10000u32)
+}
+
+/// Length of the longest valid UTF-8 prefix, as Rust's `Utf8Error::valid_up_to` counts it.
+priv fn valid_up_to(xs: Vec<u8>) -> u64 {
+    let n = xs.len()
+    let i = 0u64
+    while i < n {
+        let b = xs[i]
+        let size = if b < 0x80u8 { 1u64 } else if b >= 0xC2u8 && b <= 0xDFu8 { 2u64 } else if b >= 0xE0u8 && b <= 0xEFu8 { 3u64 } else if b >= 0xF0u8 && b <= 0xF4u8 { 4u64 } else { 0u64 }
+        if size == 0u64 || i + size > n { return i }
+        if size > 1u64 {
+            let second = xs[i + 1u64]
+            let lo = if b == 0xE0u8 { 0xA0u8 } else if b == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+            let hi = if b == 0xEDu8 { 0x9Fu8 } else if b == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+            if second < lo || second > hi { return i }
+            for k in 2u64..size {
+                if (xs[i + k] & 0xC0u8) != 0x80u8 { return i }
+            }
+        }
+        i += size
+    }
+    n
+}
+
+/// A string whose opening quote is already consumed.
+priv fn Reader.string(mut r: Reader) -> str fails { Bad } {
+    let out: Vec<u8> = []
+    loop {
+        let .Some(b) = r.next() else { fail r.bad(EOF_STRING) }
+        if b == 34u8 { break }
+        if b == 92u8 {
+            let .Some(e) = r.next() else { fail r.bad(EOF_STRING) }
+            if e == 34u8 || e == 92u8 || e == 47u8 {
+                out.push(e)
+            } else if e == 98u8 {
+                out.push(8u8)
+            } else if e == 102u8 {
+                out.push(12u8)
+            } else if e == 110u8 {
+                out.push(10u8)
+            } else if e == 114u8 {
+                out.push(13u8)
+            } else if e == 116u8 {
+                out.push(9u8)
+            } else if e == 117u8 {
+                r.unicode_escape(mut out)?
+            } else {
+                fail r.bad("invalid escape")
+            }
+        } else if b < 32u8 {
+            fail r.bad("control character (\\u0000-\\u001F) found while parsing a string")
+        } else {
+            out.push(b)
+        }
+    }
+    let total = out.len()
+    let valid = valid_up_to(out)
+    if valid < total {
+        let e = r.bad("invalid unicode code point")
+        e.column = if e.column > total - valid { e.column - (total - valid) } else { 0u64 }
+        fail e
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// `significand * 10^exponent`, or `None` when it is too large for f64.
+priv fn scale(significand: u64, exponent: i64) -> Option<f64> {
+    let f = std.u64.to_f64(significand)
+    let e = exponent
+    loop {
+        let size = if e < 0i64 { 0i64 - e } else { e }
+        if size <= 308i64 {
+            let pow = std.num.parse_f64("1e${size}") ?? 1.0
+            if e >= 0i64 {
+                f = f * pow
+                if std.f64.is_infinite(f) { return .None }
+            } else {
+                f = f / pow
+            }
+            return .Some(f)
+        }
+        if f == 0.0 { return .Some(f) }
+        if e >= 0i64 { return .None }
+        f = f / 1.0e308
+        e += 308i64
+    }
+}
+
+priv fn Reader.float(r: Reader, positive: bool, significand: u64, exponent: i64) -> Content fails { Bad } {
+    match scale(significand, exponent) {
+        .Some(f) => Content.F64 { v: if positive { f } else { -f } }
+        .None => fail r.bad(OUT_OF_RANGE)
+    }
+}
+
+priv fn fits(significand: u64, digit: u64) -> bool {
+    significand < 1844674407370955161u64 || (significand == 1844674407370955161u64 && digit <= 5u64)
+}
+
+priv fn Reader.exponent(mut r: Reader, positive: bool, significand: u64, start: i64) -> Content fails { Bad } {
+    r.eat()
+    let up = true
+    if r.peek() is .Some(sign) {
+        if sign == 43u8 || sign == 45u8 {
+            r.eat()
+            up = sign == 43u8
+        }
+    }
+    let .Some(first) = r.next() else { fail r.bad(EOF_VALUE) }
+    if first < 48u8 || first > 57u8 { fail r.bad(INVALID_NUMBER) }
+    let exp = (first - 48u8).to_i64()
+    loop {
+        let next = r.peek()
+        if !is_digit(next) { break }
+        r.eat()
+        let digit = ((next ?? 48u8) - 48u8).to_i64()
+        if exp * 10i64 + digit > 2147483647i64 {
+            if significand != 0u64 && up { fail r.bad(OUT_OF_RANGE) }
+            while is_digit(r.peek()) { r.eat() }
+            return Content.F64 { v: if positive { 0.0 } else { -0.0 } }
+        }
+        exp = exp * 10i64 + digit
+    }
+    let total = std.num.clamp(if up { start + exp } else { start - exp }, -2147483648i64, 2147483647i64)
+    r.float(positive, significand, total)?
+}
+
+priv fn Reader.decimal(mut r: Reader, positive: bool, start: u64, before: i64) -> Content fails { Bad } {
+    r.eat()
+    let significand = start
+    let after = 0i64
+    loop {
+        let next = r.peek()
+        if !is_digit(next) { break }
+        let digit = ((next ?? 48u8) - 48u8).to_u64()
+        if !fits(significand, digit) {
+            while is_digit(r.peek()) { r.eat() }
+            if is_exponent(r.peek()) { return r.exponent(positive, significand, before + after)? }
+            return r.float(positive, significand, before + after)?
+        }
+        r.eat()
+        significand = significand * 10u64 + digit
+        after -= 1i64
+    }
+    if after == 0i64 {
+        if r.peek() is .None { fail r.bad(EOF_VALUE) }
+        fail r.bad(INVALID_NUMBER)
+    }
+    if is_exponent(r.peek()) { return r.exponent(positive, significand, before + after)? }
+    r.float(positive, significand, before + after)?
+}
+
+/// What follows the integer digits; `extra` counts digits that no longer fit in u64.
+priv fn Reader.number_tail(mut r: Reader, positive: bool, significand: u64, extra: i64, long: bool) -> Content fails { Bad } {
+    let next = r.peek()
+    if next is .Some(b) {
+        if b == 46u8 { return r.decimal(positive, significand, extra)? }
+    }
+    if is_exponent(next) { return r.exponent(positive, significand, extra)? }
+    if long { return r.float(positive, significand, extra)? }
+    if positive { return Content.U64 { v: significand } }
+    if significand == 0u64 || significand > 9223372036854775808u64 {
+        return Content.F64 { v: -(std.u64.to_f64(significand)) }
+    }
+    Content.I64 { v: std.u64.wrapping_neg(significand).to_i64() }
+}
+
+/// A number whose minus sign, if any, is already consumed.
+priv fn Reader.number(mut r: Reader, positive: bool) -> Content fails { Bad } {
+    let .Some(first) = r.next() else { fail r.bad(EOF_VALUE) }
+    if first < 48u8 || first > 57u8 { fail r.bad(INVALID_NUMBER) }
+    if first == 48u8 {
+        if is_digit(r.peek()) { fail r.bad(INVALID_NUMBER) }
+        return r.number_tail(positive, 0u64, 0i64, false)?
+    }
+    let significand = (first - 48u8).to_u64()
+    loop {
+        let next = r.peek()
+        if !is_digit(next) { return r.number_tail(positive, significand, 0i64, false)? }
+        let digit = ((next ?? 48u8) - 48u8).to_u64()
+        if !fits(significand, digit) { break }
+        r.eat()
+        significand = significand * 10u64 + digit
+    }
+    let extra = 0i64
+    while is_digit(r.peek()) {
+        r.eat()
+        extra += 1i64
+    }
+    r.number_tail(positive, significand, extra, true)?
+}
+
+priv fn Reader.enter(mut r: Reader) fails { Bad } {
+    r.depth_left -= 1u64
+    if r.depth_left == 0u64 { fail r.bad("recursion limit exceeded") }
+    r.eat()
+}
+
+/// Move to the next array element; false at the closing bracket.
+priv fn Reader.next_element(mut r: Reader, first: bool) -> bool fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_LIST) }
+    if b == 93u8 { return false }
+    if first { return true }
+    if b != 44u8 { fail r.bad("expected `,` or `]`") }
+    r.eat()
+    let .Some(after) = r.skip_space() else { fail r.bad(EOF_VALUE) }
+    if after == 93u8 { fail r.bad(TRAILING_COMMA) }
+    true
+}
+
+/// Move to the next object key and read it; `None` at the closing brace.
+pub fn Reader.next_key(mut r: Reader, first: bool) -> Option<str> fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_OBJECT) }
+    if b == 125u8 { return .None }
+    let quote = b
+    if !first {
+        if b != 44u8 { fail r.bad("expected `,` or `}`") }
+        r.eat()
+        let .Some(after) = r.skip_space() else { fail r.bad(EOF_VALUE) }
+        if after == 125u8 { fail r.bad(TRAILING_COMMA) }
+        quote = after
+    }
+    if quote != 34u8 { fail r.bad("key must be a string") }
+    r.eat()
+    .Some(r.string()?)
+}
+
+/// The colon between a key and its value.
+pub fn Reader.colon(mut r: Reader) fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_OBJECT) }
+    if b != 58u8 { fail r.bad("expected `:`") }
+    r.eat()
+}
+
+/// Open the root object. Any other value is reported as a wrong type for `expected`.
+pub fn Reader.open_object(mut r: Reader, expected: str) fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_VALUE) }
+    if b != 123u8 { fail r.wrong_type(expected) }
+    r.enter()?
+}
+
+/// Close the object opened by `open_object`.
+pub fn Reader.close_object(mut r: Reader) fails { Bad } {
+    r.depth_left += 1u64
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_OBJECT) }
+    if b == 44u8 { fail r.bad(TRAILING_COMMA) }
+    if b != 125u8 { fail r.bad(TRAILING_CHARACTERS) }
+    r.eat()
+}
+
+/// Nothing but whitespace may follow the root value.
+pub fn Reader.end(mut r: Reader) fails { Bad } {
+    if r.skip_space() is .Some(_) { fail r.bad(TRAILING_CHARACTERS) }
+}
+
+/// The failure for a value of the wrong type. Containers are not read, only named.
+priv fn Reader.wrong_type(mut r: Reader, expected: str) -> Bad {
+    let found: Result<Content, Bad> = try { r.scalar()? }
+    match found {
+        .Ok(c) => r.locate(invalid_type(c, expected))
+        .Err(e) => e
+    }
+}
+
+/// A value that is not descended into: `[` and `{` come back empty, unread.
+priv fn Reader.scalar(mut r: Reader) -> Content fails { Bad } {
+    let b = r.peek() ?? 0u8
+    if b == 91u8 { return Content.Seq { items: [] } }
+    if b == 123u8 { return Content.Map { entries: [] } }
+    if b == 45u8 {
+        r.eat()
+        return r.number(false)?
+    }
+    if b >= 48u8 && b <= 57u8 { return r.number(true)? }
+    if b != 110u8 && b != 116u8 && b != 102u8 && b != 34u8 { fail r.bad("expected value") }
+    r.eat()
+    if b == 34u8 { return Content.Str { v: r.string()? } }
+    if b == 110u8 {
+        r.ident("ull")?
+        return Content.Null
+    }
+    if b == 116u8 { r.ident("rue")? } else { r.ident("alse")? }
+    Content.Bool { v: b == 116u8 }
+}
+
+/// A string value read straight from the input.
+pub fn Reader.string_value(mut r: Reader) -> str fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_VALUE) }
+    if b != 34u8 { fail r.wrong_type("a string") }
+    r.eat()
+    r.string()?
+}
+
+/// A string or null.
+pub fn Reader.optional_string(mut r: Reader) -> Option<str> fails { Bad } {
+    if (r.skip_space() ?? 0u8) == 110u8 {
+        r.eat()
+        r.ident("ull")?
+        return .None
+    }
+    .Some(r.string_value()?)
+}
+
+/// Any value, fully read.
+pub fn Reader.value(mut r: Reader) -> Content fails { Bad } {
+    let .Some(b) = r.skip_space() else { fail r.bad(EOF_VALUE) }
+    if b == 91u8 {
+        r.enter()?
+        let items: Vec<Content> = []
+        while r.next_element(items.len() == 0u64)? { items.push(r.value()?) }
+        r.depth_left += 1u64
+        r.eat()
+        return Content.Seq { items: move items }
+    }
+    if b == 123u8 {
+        r.enter()?
+        let entries: Vec<Entry> = []
+        loop {
+            let .Some(key) = r.next_key(entries.len() == 0u64)? else { break }
+            r.colon()?
+            entries.push(Entry { key, value: r.value()? })
+        }
+        r.depth_left += 1u64
+        r.eat()
+        return Content.Map { entries: move entries }
+    }
+    r.scalar()?
+}
+
+/// A failure without a position; the reader attaches one later.
+pub fn custom(message: str) -> Bad {
+    Bad { message: message.clone(), line: 0u64, column: 0u64 }
+}
+
+pub fn invalid_type(found: Content, expected: str) -> Bad {
+    custom("invalid type: ${describe(found)}, expected ${expected}")
+}
+
+/// serde's name for a value inside an error message.
+pub fn describe(c: Content) -> str {
+    match c {
+        .Null => "null"
+        .Bool(v) => "boolean `${v}`"
+        .U64(v) => "integer `${v}`"
+        .I64(v) => "integer `${v}`"
+        .F64(v) => "floating point `${float_text(v)}`"
+        .Str(v) => "string ${pdu.rust_text.debug(v)}"
+        .Seq { .. } => "sequence"
+        .Map { .. } => "map"
+    }
+}
+
+/// Shortest decimal text of `x` in serde_json's layout: `1.5`, `0.001`, `1.2e+20`.
+pub fn float_text(x: f64) -> str {
+    let negative = std.f64.to_bits(x) >> 63u32 == 1u64
+    let shown = "${x}"
+    let digits = ""
+    let point = 0i64
+    let exp = 0i64
+    let seen_point = false
+    let i = 0u64
+    while i < shown.len() {
+        let b = shown.byte(i)
+        if b == 46u8 {
+            seen_point = true
+        } else if b == 101u8 || b == 69u8 {
+            let from = if shown.byte(i + 1u64) == 43u8 { i + 2u64 } else { i + 1u64 }
+            exp = std.num.parse_i64(shown[from..shown.len()]) ?? 0i64
+            break
+        } else if b >= 48u8 && b <= 57u8 {
+            if digits.len() > 0u64 || b != 48u8 {
+                digits.push(shown[i..i + 1u64])
+                if !seen_point { point += 1i64 }
+            } else if seen_point {
+                point -= 1i64
+            }
+        }
+        i += 1u64
+    }
+    let sign = if negative { "-" } else { "" }
+    let used = digits.len()
+    while used > 0u64 && digits.byte(used - 1u64) == 48u8 { used -= 1u64 }
+    if used == 0u64 { return "${sign}0.0" }
+    // Value is `0.digits * 10^(point + exp)`; `lead` is the exponent of the first digit.
+    let lead = point + exp - 1i64
+    let body = ""
+    if lead >= -5i64 && lead < 0i64 {
+        body.push("0.")
+        for _i in 1i64..-lead { body.push("0") }
+        body.push(digits[0u64..used])
+    } else if lead >= 0i64 && lead <= 15i64 {
+        let whole = lead.to_u64() + 1u64
+        if used <= whole {
+            body.push(digits[0u64..used])
+            for _i in used..whole { body.push("0") }
+            body.push(".0")
+        } else {
+            body.push(digits[0u64..whole])
+            body.push(".")
+            body.push(digits[whole..used])
+        }
+    } else {
+        body.push(digits[0u64..1u64])
+        if used > 1u64 {
+            body.push(".")
+            body.push(digits[1u64..used])
+        }
+        body.push("e")
+        body.push(if lead < 0i64 { "-" } else { "+" })
+        let size = if lead < 0i64 { -lead } else { lead }
+        if size < 10i64 { body.push("0") }
+        body.push("${size}")
+    }
+    "${sign}${body}"
+}

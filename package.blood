@@ -1,0 +1,6 @@
+Package {
+    name: "pdu"
+    version: "0.24.1"
+    entry: "pdu.main"
+    ffi: Ffi { symbols: ["getattrlistbulk"] }
+}

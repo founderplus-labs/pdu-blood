@@ -1,0 +1,295 @@
+namespace pdu.rust_text
+
+// Text rules pdu inherits from its Rust dependencies: the column width of a string
+// (crate unicode-width 0.1.14) and the `{:?}` form of a string (Rust 1.100 core).
+
+// Context carried from the character on the right while measuring right to left.
+priv const DEFAULT: u32 = 0u32
+priv const LINE_FEED: u32 = 0x0001u32
+priv const EMOJI_MODIFIER: u32 = 0x0002u32
+priv const REGIONAL: u32 = 0x0003u32
+priv const SEVERAL_REGIONAL: u32 = 0x0004u32
+priv const EMOJI: u32 = 0x0005u32
+priv const ZWJ_EMOJI: u32 = 0x1006u32
+priv const VS16_ZWJ_EMOJI: u32 = 0x9006u32
+priv const KEYCAP_ZWJ_EMOJI: u32 = 0x1007u32
+priv const VS16_KEYCAP_ZWJ_EMOJI: u32 = 0x9007u32
+priv const REGIONAL_ZWJ: u32 = 0x0009u32
+priv const EVEN_REGIONAL_ZWJ: u32 = 0x000Au32
+priv const ODD_REGIONAL_ZWJ: u32 = 0x000Bu32
+priv const TAG_END: u32 = 0x0010u32
+priv const TAG_D1: u32 = 0x0011u32
+priv const TAG_D2: u32 = 0x0012u32
+priv const TAG_D3: u32 = 0x0013u32
+priv const TAG_A1: u32 = 0x0019u32
+priv const TAG_A3: u32 = 0x001Bu32
+priv const TAG_A4: u32 = 0x001Cu32
+priv const TAG_A6: u32 = 0x001Eu32
+priv const VS15: u32 = 0x4000u32
+priv const VS16: u32 = 0x8000u32
+priv const ALEF: u32 = 0x30FFu32
+priv const LAMED: u32 = 0x3800u32
+priv const ZWJ_LAMED: u32 = 0x3C00u32
+priv const BUGINESE_YA: u32 = 0x3801u32
+priv const ZWJ_BUGINESE_YA: u32 = 0x3C01u32
+priv const BUGINESE_I_ZWJ_YA: u32 = 0x3C02u32
+priv const TIFINAGH: u32 = 0x3803u32
+priv const ZWJ_TIFINAGH: u32 = 0x3C03u32
+priv const TIFINAGH_JOINER: u32 = 0x3C04u32
+priv const LISU_TONE: u32 = 0x3C05u32
+priv const ORKHON_I: u32 = 0x3806u32
+priv const ZWJ_ORKHON_I: u32 = 0x3C06u32
+priv const KHMER_COENG: u32 = 0x3C07u32
+
+@derive(Copy)
+priv struct Step {
+    priv add: i64
+    priv info: u32
+}
+
+priv fn step(add: i64, info: u32) -> Step { Step { add, info } }
+
+priv fn between(c: u32, lo: u32, hi: u32) -> bool { c >= lo && c <= hi }
+
+/// Binary search in a flat ascending list of inclusive `lo, hi` pairs.
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo = 0u64
+    let hi = table.len() / 2u64
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c < table[mid * 2u64] {
+            hi = mid
+        } else if c > table[mid * 2u64 + 1u64] {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Unicode scalars of `s`, in order.
+pub fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let size = if b < 0x80u32 { 1u64 } else if b < 0xE0u32 { 2u64 } else if b < 0xF0u32 { 3u64 } else { 4u64 }
+        let cp = if size == 1u64 { b } else if size == 2u64 { b & 0x1Fu32 } else if size == 3u64 { b & 0x0Fu32 } else { b & 0x07u32 }
+        for k in 1u64..size {
+            cp = (cp << 6u32) | (s.byte(i + k).to_u32() & 0x3Fu32)
+        }
+        out.push(cp)
+        i += size
+    }
+    out
+}
+
+priv fn white_space(c: u32) -> bool {
+    between(c, 0x09u32, 0x0Du32) || c == 0x20u32 || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 || between(c, 0x2000u32, 0x200Au32)
+        || between(c, 0x2028u32, 0x2029u32) || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+/// `s` without Unicode white space around it, like Rust's `str::trim`.
+pub fn trim(s: str) -> str {
+    let cs = scalars(s)
+    let first = 0u64
+    let end = cs.len()
+    while first < end && white_space(cs[first]) { first += 1u64 }
+    while end > first && white_space(cs[end - 1u64]) { end -= 1u64 }
+    let out = ""
+    for i in first..end { out.push(std.text.from_scalar(cs[i])) }
+    out
+}
+
+/// Width and context of one character on its own.
+priv fn lookup(c: u32) -> Step {
+    if in_ranges(pdu.unicode_tables.SPECIAL, c) {
+        if c == 0x0Au32 { return step(1i64, LINE_FEED) }
+        if c == 0x5DCu32 { return step(1i64, LAMED) }
+        if between(c, 0x622u32, 0x882u32) { return step(1i64, ALEF) }
+        if between(c, 0x1780u32, 0x17AFu32) { return step(1i64, KHMER_COENG) }
+        if c == 0x17D8u32 { return step(3i64, DEFAULT) }
+        if c == 0x1A10u32 { return step(1i64, BUGINESE_YA) }
+        if between(c, 0x2D31u32, 0x2D6Fu32) { return step(1i64, TIFINAGH) }
+        if between(c, 0xA4FCu32, 0xA4FDu32) { return step(1i64, LISU_TONE) }
+        if c == 0xFE0Eu32 { return step(0i64, VS15) }
+        if c == 0xFE0Fu32 { return step(0i64, VS16) }
+        if c == 0x10C03u32 { return step(1i64, ORKHON_I) }
+        if between(c, 0x1F1E6u32, 0x1F1FFu32) { return step(1i64, REGIONAL) }
+        if between(c, 0x1F3FBu32, 0x1F3FFu32) { return step(2i64, EMOJI_MODIFIER) }
+        return step(2i64, EMOJI)
+    }
+    if in_ranges(pdu.unicode_tables.WIDE, c) { return step(2i64, DEFAULT) }
+    if in_ranges(pdu.unicode_tables.ZERO_WIDTH, c) { return step(0i64, DEFAULT) }
+    step(1i64, DEFAULT)
+}
+
+priv fn ligature_transparent(c: u32) -> bool {
+    c == 0x34Fu32 || between(c, 0x17B4u32, 0x17B5u32) || between(c, 0x180Bu32, 0x180Du32) || c == 0x180Fu32
+        || c == 0x200Du32 || between(c, 0xFE00u32, 0xFE0Fu32) || between(c, 0xE0100u32, 0xE01EFu32)
+}
+
+priv fn transparent_zero_width(c: u32) -> bool {
+    lookup(c).add == 0i64 && !in_ranges(pdu.unicode_tables.NON_TRANSPARENT_ZERO, c)
+}
+
+priv fn emoji_base(c: u32) -> bool { in_ranges(pdu.unicode_tables.EMOJI_BASE, c) }
+
+priv fn regional(c: u32) -> bool { between(c, 0x1F1E6u32, 0x1F1FFu32) }
+
+priv fn tag_letter(c: u32) -> bool { between(c, 0xE0061u32, 0xE007Au32) }
+
+priv fn tag_digit(c: u32) -> bool { between(c, 0xE0030u32, 0xE0039u32) }
+
+priv fn tifinagh_letter(c: u32) -> bool { between(c, 0x2D31u32, 0x2D65u32) || c == 0x2D6Fu32 }
+
+/// Letters and scripts that merge with the character to their right.
+priv fn ligature(c: u32, next: u32) -> Option<Step> {
+    if next == ALEF {
+        if c == 0x644u32 || between(c, 0x6B5u32, 0x6B8u32) || c == 0x76Au32 || c == 0x8A6u32 || c == 0x8C7u32 {
+            return .Some(step(0i64, DEFAULT))
+        }
+        if transparent_zero_width(c) { return .Some(step(0i64, ALEF)) }
+    }
+    if next == ZWJ_LAMED && c == 0x5D0u32 { return .Some(step(0i64, DEFAULT)) }
+    if next == KHMER_COENG && c == 0x17D2u32 { return .Some(step(-1i64, DEFAULT)) }
+    if next == ZWJ_BUGINESE_YA && c == 0x1A17u32 { return .Some(step(0i64, BUGINESE_I_ZWJ_YA)) }
+    if next == BUGINESE_I_ZWJ_YA && c == 0x1A15u32 { return .Some(step(0i64, DEFAULT)) }
+    if (next == TIFINAGH || next == ZWJ_TIFINAGH) && c == 0x2D7Fu32 { return .Some(step(1i64, TIFINAGH_JOINER)) }
+    if next == ZWJ_TIFINAGH && tifinagh_letter(c) { return .Some(step(0i64, DEFAULT)) }
+    if next == TIFINAGH_JOINER && tifinagh_letter(c) { return .Some(step(-1i64, DEFAULT)) }
+    if next == LISU_TONE && between(c, 0xA4F8u32, 0xA4FBu32) { return .Some(step(0i64, DEFAULT)) }
+    if next == ZWJ_ORKHON_I && c == 0x10C32u32 { return .Some(step(0i64, DEFAULT)) }
+    .None
+}
+
+/// Emoji sequences: skin tones, flags, keycaps, joined people and tag flags.
+priv fn emoji_sequence(c: u32, next: u32) -> Option<Step> {
+    if next == EMOJI_MODIFIER && in_ranges(pdu.unicode_tables.MODIFIER_BASE, c) { return .Some(step(0i64, EMOJI)) }
+    if (next == REGIONAL || next == SEVERAL_REGIONAL) && regional(c) { return .Some(step(1i64, SEVERAL_REGIONAL)) }
+    if c == 0x200Du32 && (next == EMOJI || next == SEVERAL_REGIONAL || next == EVEN_REGIONAL_ZWJ || next == ODD_REGIONAL_ZWJ || next == EMOJI_MODIFIER) {
+        return .Some(step(0i64, ZWJ_EMOJI))
+    }
+    if next == ZWJ_EMOJI && c == 0x20E3u32 { return .Some(step(0i64, KEYCAP_ZWJ_EMOJI)) }
+    if next == VS16_ZWJ_EMOJI && emoji_base(c) { return .Some(step(0i64, EMOJI)) }
+    if next == VS16_KEYCAP_ZWJ_EMOJI && (between(c, 0x30u32, 0x39u32) || c == 0x23u32 || c == 0x2Au32) {
+        return .Some(step(0i64, EMOJI))
+    }
+    if next == ZWJ_EMOJI && regional(c) { return .Some(step(1i64, REGIONAL_ZWJ)) }
+    if (next == REGIONAL_ZWJ || next == ODD_REGIONAL_ZWJ) && regional(c) { return .Some(step(-1i64, EVEN_REGIONAL_ZWJ)) }
+    if next == EVEN_REGIONAL_ZWJ && regional(c) { return .Some(step(3i64, ODD_REGIONAL_ZWJ)) }
+    if next == ZWJ_EMOJI && between(c, 0x1F3FBu32, 0x1F3FFu32) { return .Some(step(0i64, EMOJI_MODIFIER)) }
+    if next == ZWJ_EMOJI && c == 0xE007Fu32 { return .Some(step(0i64, TAG_END)) }
+    if tag_letter(c) {
+        if next == TAG_END { return .Some(step(0i64, TAG_A1)) }
+        if next >= TAG_A1 && next < TAG_A6 { return .Some(step(0i64, next + 1u32)) }
+    }
+    if tag_digit(c) {
+        if next == TAG_END || between(next, TAG_A1, TAG_A4) { return .Some(step(0i64, TAG_D1)) }
+        if next == TAG_D1 { return .Some(step(0i64, TAG_D2)) }
+        if next == TAG_D2 { return .Some(step(0i64, TAG_D3)) }
+    }
+    if c == 0x1F3F4u32 && (between(next, TAG_A3, TAG_A6) || next == TAG_D3) { return .Some(step(0i64, EMOJI)) }
+    if next == ZWJ_EMOJI && lookup(c).info == EMOJI { return .Some(step(0i64, EMOJI)) }
+    .None
+}
+
+priv fn width_before(c: u32, right: u32) -> Step {
+    let next = right
+    if (next & 0x8000u32) != 0u32 {
+        if emoji_base(c) {
+            let joined = (next & 0xB000u32) == 0x9000u32
+            return step(if joined { 0i64 } else { 2i64 }, EMOJI)
+        }
+        next = if (next & 0x2000u32) != 0u32 { next & 0x7FFFu32 } else { DEFAULT }
+    }
+    if c <= 0xA0u32 {
+        if c == 0x0Au32 { return step(0i64, LINE_FEED) }
+        if c == 0x0Du32 && next == LINE_FEED { return step(0i64, DEFAULT) }
+        return step(1i64, DEFAULT)
+    }
+    if next == DEFAULT { return lookup(c) }
+    if c == 0xFE0Fu32 {
+        let keeps = (next & 0x2000u32) != 0u32 || (next & 0x9000u32) == 0x1000u32
+        return step(0i64, if keeps { next | 0x8000u32 } else { VS16 })
+    }
+    if c == 0xFE0Eu32 {
+        return step(0i64, if (next & 0x2000u32) != 0u32 { next | 0x4000u32 } else { VS15 })
+    }
+    if (next & 0x4000u32) != 0u32 {
+        if in_ranges(pdu.unicode_tables.TEXT_BASE, c) { return step(1i64, DEFAULT) }
+        next = next & 0xBFFFu32
+    }
+    if (next & 0x0800u32) != 0u32 {
+        if c == 0x200Du32 { return step(0i64, next | 0x0400u32) }
+        if ligature_transparent(c) { return step(0i64, next) }
+    }
+    if ligature(c, next) is .Some(s) { return s }
+    if emoji_sequence(c, next) is .Some(s) { return s }
+    lookup(c)
+}
+
+/// Terminal columns `s` takes, the way pdu measures names and cells.
+pub fn width(s: str) -> u64 {
+    let cs = scalars(s)
+    let sum = 0i64
+    let info = DEFAULT
+    let i = cs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let st = width_before(cs[i], info)
+        sum += st.add
+        info = st.info
+    }
+    sum.to_u64()
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let shift = 28u32
+    loop {
+        let d = ((n >> shift) & 0xFu32).to_u64()
+        if d != 0u64 || out.len() > 0u64 || shift == 0u32 { out.push(digits[d..d + 1u64]) }
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+    out
+}
+
+/// `s` in quotes with Rust's `{:?}` escapes.
+pub fn debug(s: str) -> str {
+    let out = "\""
+    let from = 0u64
+    let at = 0u64
+    for c in scalars(s) {
+        let size = if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+        let esc = if c == 0x22u32 {
+            "\\\""
+        } else if c == 0x5Cu32 {
+            "\\\\"
+        } else if c == 0x0Au32 {
+            "\\n"
+        } else if c == 0x0Du32 {
+            "\\r"
+        } else if c == 0x09u32 {
+            "\\t"
+        } else if c == 0u32 {
+            "\\0"
+        } else if c < 0x20u32 || (c >= 0x7Fu32 && in_ranges(pdu.unicode_tables.ESCAPED, c)) {
+            "\\u{${hex(c)}}"
+        } else {
+            ""
+        }
+        if esc.len() > 0u64 {
+            out.push(s[from..at])
+            out.push(esc)
+            from = at + size
+        }
+        at += size
+    }
+    out.push(s[from..s.len()])
+    out.push("\"")
+    out
+}

@@ -1,0 +1,72 @@
+namespace pdu.bytes_format
+
+/// How numbers of bytes are displayed.
+@derive(Copy, Eq)
+pub enum Format {
+    Plain
+    Metric
+    Binary
+}
+
+priv const KILO: u64 = 1000u64
+priv const KIBI: u64 = 1024u64
+
+/// Format a quantity of bytes the same way pdu does.
+pub fn format_bytes(value: u64, fmt: Format) -> str {
+    match fmt {
+        Format.Plain => "$value"
+        Format.Metric => units(value, KILO)
+        Format.Binary => units(value, KIBI)
+    }
+}
+
+/// Format a quantity of blocks (plain decimal, no unit).
+pub fn format_blocks(value: u64) -> str {
+    "$value"
+}
+
+priv fn pow(base: u64, exp: u64) -> u64 {
+    let acc = 1u64
+    let i = 0u64
+    while i < exp {
+        acc *= base
+        i += 1u64
+    }
+    acc
+}
+
+priv fn units(value: u64, base: u64) -> str {
+    if value >= pow(base, 5u64) {
+        big(value, pow(base, 5u64), "P")
+    } else if value >= pow(base, 4u64) {
+        big(value, pow(base, 4u64), "T")
+    } else if value >= pow(base, 3u64) {
+        big(value, pow(base, 3u64), "G")
+    } else if value >= pow(base, 2u64) {
+        big(value, pow(base, 2u64), "M")
+    } else if value >= pow(base, 1u64) {
+        big(value, pow(base, 1u64), "K")
+    } else {
+        "${value}   "
+    }
+}
+
+priv fn big(value: u64, scale: u64, unit: str) -> str {
+    // Same arithmetic as pdu: an f32 division, then its exact value printed with one decimal.
+    // Rust rounds exact ties to even, so 1280 bytes is 1.2K.
+    let coef = std.f32.to_f64(std.u64.to_f32(value) / std.u64.to_f32(scale))
+    let scaled = coef * 10.0
+    let tenths = std.f64.to_u64(scaled)
+    let rest = scaled - std.u64.to_f64(tenths)
+    if rest > 0.5 || (rest == 0.5 && tenths % 2u64 == 1u64) { tenths += 1u64 }
+    "${tenths / 10u64}.${tenths % 10u64}${unit}"
+}
+
+/// Rounded integer division, like the rounded-div crate: ties round up. Doubling the
+/// remainder wraps on overflow, as it does in pdu's release build.
+@overflow(wrap)
+pub fn rounded_div(dividend: u64, divisor: u64) -> u64 {
+    let q = dividend / divisor
+    let r = dividend % divisor
+    if r * 2u64 >= divisor { q + 1u64 } else { q }
+}
